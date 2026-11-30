@@ -1,4 +1,5 @@
 // 小 V猫只负责定位和触发发送。是否送达由 B 站页面回读确认。
+import { isDeepStrictEqual } from 'node:util';
 import { parseToolResultJson, upstreamCredentials } from '../../vcat-upstream.mjs';
 
 const REPLY = 'vcat_reply_comment';
@@ -123,8 +124,7 @@ export function createBiliVcat({ open = openUpstream, timeoutMs = TIMEOUT_MS } =
           }
           try {
             const result = await client.callTool({ name, arguments: args }, undefined, { signal });
-            assertLocationSuccess(result);
-            return parseToolResultJson(result);
+            return parseLocationResult(result);
           } catch {
             throw new Error('小 V猫定位工具调用失败');
           }
@@ -138,18 +138,36 @@ export function createBiliVcat({ open = openUpstream, timeoutMs = TIMEOUT_MS } =
 }
 
 function assertLocationSuccess(payload) {
-  // 检查整个响应，避免用带失败标志的包装层或部分数据作定位依据。
+  // 检查响应外壳及列表容器。数组里的评论或消息字段属于业务数据。
   const pending = [payload];
   const seen = new Set();
   while (pending.length) {
     const node = pending.pop();
-    if (!node || typeof node !== 'object' || seen.has(node)) continue;
+    if (!node || typeof node !== 'object' || Array.isArray(node) || seen.has(node)) continue;
     seen.add(node);
     if ((node.error != null && node.error !== false) || node.success === false || node.isError || node.ok === false) {
       throw new Error('小 V猫定位返回错误');
     }
     for (const value of Object.values(node)) if (value && typeof value === 'object') pending.push(value);
   }
+}
+
+function parseLocationResult(result) {
+  assertLocationSuccess(result);
+  const payload = parseToolResultJson(result);
+  if (result?.structuredContent === undefined) return payload;
+  const texts = (result.content ?? [])
+    .filter((item) => item?.type === 'text' && typeof item.text === 'string')
+    .map((item) => item.text);
+  // 检查独立 JSON 文本块，也检查被拆成多个块的 JSON。
+  const copies = texts.length > 1 ? [...texts, texts.join('\n')] : texts;
+  for (const text of copies) {
+    let copy;
+    try { copy = JSON.parse(text); } catch { continue; }
+    assertLocationSuccess(copy);
+    if (!isDeepStrictEqual(payload, copy)) throw new Error('小 V猫定位的结构与文本不一致');
+  }
+  return payload;
 }
 
 function rowsOf(payload, key) {

@@ -457,3 +457,111 @@ test('R8 写前租约丢失时停止，不调写工具也不回落', async (t) =
   assert.deepEqual(s.stages(), ['prepare']);
   assert.equal(s.fake.writes().length, 0);
 });
+
+function fullReplyPage({ sent = false, extra = true } = {}) {
+  const pages = [];
+  const read = (url) => {
+    const pn = Number(url.searchParams.get('pn'));
+    pages.push(pn);
+    const after = typeof sent === 'function' ? sent() : sent;
+    const rows = Array.from({ length: 20 }, (_, i) => ({ rpid: `peer-${i}`, parent: 'r1', mid: '9001' }));
+    if (after) rows[0] = { rpid: 'new', parent: 'r1', mid: ME, content: { message: request.text } };
+    if (extra) rows.push({ rpid: 'older', parent: 'r1', mid: ME, content: { message: request.text } });
+    return { page: { count: 20 }, root: { rpid: 'r1', rcount: 20 }, replies: rows.slice((pn - 1) * 20, pn * 20) };
+  };
+  return { pages, read };
+}
+
+test('R2-1 评论首屏满 20 条且总数偏小，探到第二页已有我的回复后拦截', async (t) => {
+  const { pages, read } = fullReplyPage();
+  const s = setup(t, {}, { api: stageApi(read) });
+  const out = await s.run();
+  assert.deepEqual([out.status, out.reason, s.fake.writes().length], ['failed', 'thread-incomplete', 0]);
+  assert.deepEqual(pages, [1, 2]);
+});
+
+test('R2-1 评论回读满页再探下一页，有额外条目则不确认送达', async (t) => {
+  let sent = false;
+  const { pages, read } = fullReplyPage({ sent: true });
+  const api = stageApi((url) => sent ? read(url) : { page: { count: 0 }, root: { rpid: 'r1' }, replies: [] });
+  const s = setup(t, { write: () => { sent = true; } }, { api });
+  const out = await s.run();
+  assert.deepEqual([out.status, out.reason, s.fake.writes().length], ['needs_readback', 'readback-missing', 1]);
+  assert.deepEqual(pages, [1, 2]);
+});
+
+test('R2-1 评论首屏满页、次页为空且数目相符，可以继续发送', async (t) => {
+  let sent = false;
+  const { pages, read } = fullReplyPage({ sent: () => sent, extra: false });
+  const s = setup(t, { write: () => { sent = true; } }, { api: stageApi(read) });
+  const out = await s.run();
+  assert.equal(out.status, 'sent');
+  assert.deepEqual(pages, [1, 2, 1, 2]);
+});
+
+test('R2-2 私信发前空列表或缺消息序号，拦截且不回落', async (t) => {
+  for (const [name, data] of [
+    ['空列表且 has_more=1', { messages: [], has_more: 1 }],
+    ['消息缺 msg_seqno', { messages: [{ sender_uid: '777' }], has_more: 0 }],
+    ['最新消息序号不可精确表示', { messages: [{ sender_uid: '777', msg_seqno: Number.MAX_SAFE_INTEGER + 1 }] }],
+  ]) {
+    await t.test(name, async (t) => {
+      let sent = false;
+      const api = stageApi(() => sent ? { messages: [dmRow(7, ME)], has_more: 0 } : data);
+      const s = setup(t, { write: () => { sent = true; } }, { api });
+      const out = await s.run(dmRequest);
+      assert.deepEqual([out.status, out.reason, out.sendAttempted, s.fake.writes().length], ['failed', 'dm-baseline-untrusted', false, 0]);
+      assert.deepEqual(s.stages(), ['prepare']);
+    });
+  }
+});
+
+function dmRow(seq, sender) {
+  return { msg_seqno: String(seq), sender_uid: sender, msg_type: 1, content: JSON.stringify({ content: dmRequest.text }) };
+}
+
+test('R2-3 私信正数基线前 has_more=0 仍翻页，翻不动保持 needs_readback', async (t) => {
+  for (const [name, older, expectedStatus, expectedCount] of [
+    ['次页有历史同文与基线', [dmRow(11, ME), dmRow(10, '777')], 'needs_readback', 2],
+    ['次页为空且基线未覆盖', [], 'needs_readback', 0],
+    ['次页含基线且没有另一条同文', [dmRow(10, '777')], 'sent', 1],
+  ]) {
+    await t.test(name, async (t) => {
+      let sent = false;
+      const cursors = [];
+      const api = stageApi((url) => {
+        if (!sent) return { messages: [dmRow(10, '777')], has_more: 0 };
+        const cursor = url.searchParams.get('end_seqno');
+        cursors.push(cursor);
+        return { messages: cursor ? older : [dmRow(31, ME), dmRow(12, '777')], has_more: 0 };
+      });
+      const s = setup(t, { write: () => { sent = true; } }, { api });
+      const out = await s.run(dmRequest);
+      assert.deepEqual([out.status, out.readBack.count], [expectedStatus, expectedCount]);
+      assert.deepEqual(cursors, [null, '12']);
+      assert.equal(s.fake.writes().length, 1);
+    });
+  }
+});
+
+test('R2-4 定位双份响应有任一显式失败或数据冲突，写工具零次', async (t) => {
+  const located = { comments: [MATCH] };
+  for (const [name, text] of [
+    ['文本外壳显式失败', { data: { success: false, error: 'not found', comments: [] } }],
+    ['文本是无报错的冲突数据', { comments: [{ ...MATCH, postId: 'BVwrong' }] }],
+    ['文本与结构一致', located],
+  ]) {
+    await t.test(name, async (t) => {
+      const same = text === located;
+      const s = setup(t, { commentResult: { structuredContent: located, content: [{ type: 'text', text: JSON.stringify(text) }] } });
+      assert.equal((await s.run()).channel, same ? 'vcat' : 'maitian');
+      assert.equal(s.fake.writes().length, same ? 1 : 0);
+    });
+  }
+});
+
+test('R2-5 定位检查外壳及列表容器，忽略数据行中的同名字段', async (t) => {
+  const s = setup(t, { commentPayload: { data: { comments: [{ ...MATCH, error: '评论中的字段', success: false, isError: true }] } } });
+  assert.equal((await s.run()).channel, 'vcat');
+  assert.equal(s.fake.writes().length, 1);
+});

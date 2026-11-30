@@ -114,9 +114,10 @@ async function thread(api, oid, root, strict = false) {
         if (!id || seen.has(id)) return { ok: true, root: rootNode, replies, complete: false };
         seen.add(id);
       }
-      if (total === undefined || seen.size > total || rs.length < 20 || seen.size === total) {
-        return { ok: true, root: rootNode, replies, complete: seen.size === total };
+      if (total === undefined || seen.size > total || rs.length < 20) {
+        return { ok: true, root: rootNode, replies, complete: rs.length < 20 && seen.size === total };
       }
+      // 整页即使刚好达到总数也再探一页，平台总数可能偏小。
       continue;
     }
     const count = j.data?.page?.count;
@@ -201,6 +202,12 @@ function confirmed(hits, n, idOf, nativeId, sendError) {
 const msgText = (m) => { try { return JSON.parse(m.content)?.content ?? null; } catch { return null; } };
 // msg_seqno 真实样本已有 16 位（bigJson 转成了字符串），按 BigInt 比较，不丢精度
 const seqOf = (m) => { try { return BigInt(m?.msg_seqno ?? 0); } catch { return 0n; } };
+const trustedSeqOf = (m) => {
+  const value = m?.msg_seqno;
+  if (typeof value === 'string' && /^\d+$/.test(value)) return BigInt(value);
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
+  return 0n;
+};
 
 async function prepareDM(api, p) {
   const talker = String(p.target.conversationId);
@@ -212,9 +219,15 @@ async function prepareDM(api, p) {
     me = who.me;
     const j = await api.get(url);
     if (j.code !== 0 || !Array.isArray(j.data?.messages)) return { done: { uidSeen: me, blocked: 'target-not-found', detail: `fetch_session_msgs code=${j.code}`, sendAttempted: false } };
-    const latest = j.data.messages.reduce((a, m) => (seqOf(m) > seqOf(a) ? m : a), null);
+    const messages = j.data.messages;
+    const staged = p.stage === 'prepare';
+    if (staged && (!messages.length || messages.some((m) => trustedSeqOf(m) <= 0n))) {
+      return { done: { uidSeen: me, blocked: 'dm-baseline-untrusted', detail: '私信发前没有可验证的最新消息序号', sendAttempted: false } };
+    }
+    const seq = staged ? trustedSeqOf : seqOf;
+    const latest = messages.reduce((a, m) => (seq(m) > seq(a) ? m : a), null);
     if (latest && String(latest.sender_uid) === me) return { done: { uidSeen: me, blocked: 'last-is-me', detail: '会话最后一句是我', sendAttempted: false } };
-    return { ctx: { me, lastSeq: String(seqOf(latest)), url } };
+    return { ctx: { me, lastSeq: String(seq(latest)), url } };
   } catch (e) {
     return { done: { uidSeen: me ?? null, blocked: 'precheck-error', detail: errText(e), sendAttempted: false } };
   }
@@ -241,6 +254,7 @@ async function sendDMPost(api, p, { me }) {
 const DM_READBACK_PAGES = 4;
 
 async function readDMSince(api, url, baseline) {
+  if (baseline <= 0n) return { detail: '私信回读缺少可信的发前序号' };
   const messages = [];
   let cursor = null;
   for (let page = 0; page < DM_READBACK_PAGES; page++) {
@@ -250,7 +264,7 @@ async function readDMSince(api, url, baseline) {
     let oldest = null;
     const seen = new Set();
     for (const row of rows) {
-      const seq = seqOf(row);
+      const seq = trustedSeqOf(row);
       if (seq <= 0n || seen.has(seq) || (cursor !== null && seq >= cursor)) {
         return { detail: '私信回读序号无效或游标未推进' };
       }
@@ -258,9 +272,9 @@ async function readDMSince(api, url, baseline) {
       if (oldest === null || seq < oldest) oldest = seq;
     }
     messages.push(...rows);
-    const more = j.data.has_more;
-    if ((oldest !== null && oldest <= baseline) || more === 0 || more === false || more === '0') return { messages };
     if (oldest === null) break;
+    if (oldest <= baseline) return { messages };
+    // has_more 可能提前归零，只有读到发前序号或更早才算覆盖。
     cursor = oldest;
   }
   return { detail: '私信回读未覆盖发前的消息序号' };
