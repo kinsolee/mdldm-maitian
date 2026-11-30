@@ -10,7 +10,8 @@ import { ENGAGE_PLATFORMS } from '../../daemon/schedule.mjs';
 import { splitId } from './ids.mjs';
 import { ackEvent } from './query.mjs';
 import { redact } from './redact.mjs';
-import { runWriterInSpace, WRITE_TIMEOUT_MS } from './writers/index.mjs';
+import { biliVcatEnabled } from './writers/bili-vcat.mjs';
+import { routeWriter, LEASE_MS, WRITE_TIMEOUT_MS } from './writers/index.mjs';
 import { MOD_OPS, MOD_CAPS, MOD_ROUND_LIMIT, modSupported, modUnsupportedDetail, resolveBlockTarget, loadModTarget, selfTarget, modEventMatches, modAckSubject, modPrecheck, modTargetAccount, selfUids } from './moderate.mjs';
 
 export const STATUSES = ['sent', 'needs_readback', 'failed', 'duplicate', 'rejected'];
@@ -112,8 +113,8 @@ function insertAction(db, req, fields, now) {
 }
 
 function finishAction(db, id, o, now) {
-  db.prepare('UPDATE actions SET status = ?, reason = ?, detail = ?, sendAttempted = ?, readBack = ?, finishedAt = ? WHERE id = ?')
-    .run(o.status, o.reason ?? null, o.detail ?? null, o.sendAttempted ? 1 : 0, o.readBack ? JSON.stringify(o.readBack) : null, iso(now()), id);
+  db.prepare('UPDATE actions SET status = ?, reason = ?, detail = ?, sendAttempted = ?, readBack = ?, finishedAt = ?, channel = coalesce(?, channel), channelNote = ? WHERE id = ?')
+    .run(o.status, o.reason ?? null, o.detail ?? null, o.sendAttempted ? 1 : 0, o.readBack ? JSON.stringify(o.readBack) : null, iso(now()), o.channel ?? null, o.channelNote ?? null, id);
 }
 
 // 占用一个 key 的记录：24 小时内 sent 的，以及任何时候的 pending、真点过发送的 needs_readback（点了发送没确认的永远不重发）。
@@ -163,13 +164,15 @@ function reclaimStale(db, now) {
 
 // ---------- 租约 ----------
 
-function takeLease(db, platformCode, holder, now) {
+function takeLease(db, platformCode, holder, now, family) {
   const at = now();
+  const extended = platformCode === 'Bili' && family === 'write' && biliVcatEnabled();
+  const timeout = extended ? LEASE_MS.Bili : WRITE_TIMEOUT_MS[platformCode];
   const cur = db.prepare(`SELECT * FROM ${LEASE_TABLE} WHERE platformCode = ?`).get(platformCode);
   if (cur && Date.parse(cur.expiresAt) > at) return cur;
   db.prepare(`INSERT INTO ${LEASE_TABLE} (platformCode, holder, acquiredAt, expiresAt) VALUES (?, ?, ?, ?)
     ON CONFLICT(platformCode) DO UPDATE SET holder = excluded.holder, acquiredAt = excluded.acquiredAt, expiresAt = excluded.expiresAt`)
-    .run(platformCode, holder, iso(at), iso(at + WRITE_TIMEOUT_MS[platformCode] + LEASE_GRACE_MS));
+    .run(platformCode, holder, iso(at), iso(at + timeout + LEASE_GRACE_MS));
   return null;
 }
 const dropLease = (db, platformCode, holder) => db.prepare(`DELETE FROM ${LEASE_TABLE} WHERE platformCode = ? AND holder = ?`).run(platformCode, holder);
@@ -180,6 +183,7 @@ function classify(r, account) {
   if (!r?.ok) {
     const pre = BEFORE_SCRIPT[r?.reason];
     if (pre) return { status: 'failed', reason: pre, detail: redact(r?.error), sendAttempted: false };
+    if (r?.sendAttempted === false) return { status: 'failed', reason: 'precheck-error', detail: redact(r.error), sendAttempted: false };
     // 脚本可能已经点了发送（超时、异常退出、没有结果）：不知道发没发，按 needs_readback，绝不重试
     return { status: 'needs_readback', reason: `runner-${r?.reason ?? 'failed'}`, detail: redact(r?.error), sendAttempted: true };
   }
@@ -202,7 +206,7 @@ function classify(r, account) {
   return { status: 'needs_readback', reason, detail, sendAttempted: true, readBack };
 }
 
-function ackFor(db, req, actionId, now) {
+function ackFor(db, req, actionId, now, channel) {
   const mod = req.spec.family === 'moderate';
   const { type, subjectId } = mod ? modAckSubject(req) : { type: req.spec.eventType, subjectId: req.targetId };
   const outcome = req.spec.ackOutcome;
@@ -221,7 +225,7 @@ function ackFor(db, req, actionId, now) {
     if (!e || e.handledOutcome === 'replied' || e.handledOutcome === outcome) continue;
     // 只回执这个目标的同类事件（处置组的 eventId 已在入口按 modEventMatches 核对过）
     if (id !== req.eventId || !mod) { if (e.type !== type || e.subjectId !== subjectId) continue; }
-    ackEvent(db, id, outcome, `${req.op} ${actionId}`, { now, actionId });
+    ackEvent(db, id, outcome, `${req.op} ${actionId}${channel ? ` via ${channel}` : ''}`, { now, actionId });
     acked.push(id);
   }
   return acked;
@@ -276,14 +280,14 @@ async function sendTripAlerts(db, { notify, now, log }) {
  *   sendAttempted, readBack, previousActionId?, ackedEvents, writeDisabled }
  */
 export async function engageWrite(db, input, deps = {}) {
-  const { now = Date.now, runWriter = runWriterInSpace, notify = defaultNotifyLazy, log = (s) => console.error(s) } = deps;
+  const { now = Date.now, runWriter = routeWriter, notify = defaultNotifyLazy, log = (s) => console.error(s) } = deps;
   const req = checkInput(input);
   // 这次调用回收时触发了本平台的自动关：返回里 writeDisabled 要是 true
   const trippedNow = tx(db, () => reclaimStale(db, now)).has(`${req.platformCode}\t${req.spec.family}`);
   await sendTripAlerts(db, { notify, now, log });
   const out = (o) => ({ status: o.status, reason: o.reason ?? null, detail: o.detail ?? null, retryable: RETRYABLE.has(o.reason),
     op: req.op, targetId: req.targetId, ...(req.targetId !== req.inputId ? { inputTarget: req.inputId } : {}), accountId: o.accountId ?? null, idempotencyKey: req.idempotencyKey, eventId: req.eventId,
-    actionId: o.actionId ?? null, sendAttempted: !!o.sendAttempted, readBack: o.readBack ?? null,
+    actionId: o.actionId ?? null, ...(o.channel ? { channel: o.channel } : {}), sendAttempted: !!o.sendAttempted, readBack: o.readBack ?? null,
     ...(o.previousActionId ? { previousActionId: o.previousActionId } : {}), ackedEvents: o.ackedEvents ?? [], writeDisabled: !!o.writeDisabled || trippedNow });
   const done = (fields) => out({ ...fields, actionId: insertAction(db, req, fields, now) });
 
@@ -314,7 +318,7 @@ export async function engageWrite(db, input, deps = {}) {
     }
     if (prior?.status === 'sent') {
       return done({ status: 'duplicate', reason: null, detail: `同一个 idempotencyKey 在 ${prior.finishedAt ?? prior.createdAt} 已发出`, accountId: prior.accountId,
-        previousActionId: prior.id, readBack: prior.readBack ? JSON.parse(prior.readBack) : null, ackedEvents: ackFor(db, req, prior.id, now) });
+        previousActionId: prior.id, readBack: prior.readBack ? JSON.parse(prior.readBack) : null, channel: prior.channel, ackedEvents: ackFor(db, req, prior.id, now, prior.channel) });
     }
     if (prior?.status === 'needs_readback') {
       return done({ status: 'needs_readback', reason: 'previous-needs-readback', detail: '同一个 idempotencyKey 上次点了发送但没回读到，不重发，请人工去平台上看',
@@ -342,12 +346,12 @@ export async function engageWrite(db, input, deps = {}) {
     const used = db.prepare(`SELECT count(*) n FROM actions WHERE platformCode = ? AND roundKey = ? AND op IN (${inList(counted)}) AND (sendAttempted = 1 OR status = 'pending')`).get(req.platformCode, roundKeyOf(now())).n;
     if (used >= family.limit) return done({ status: 'rejected', reason: 'round-limit', detail: `${PLATFORM_NAMES[req.platformCode]}这一轮（整点小时）${family.perOp ? `${req.op} ` : ''}已 ${used} 条，上限 ${family.limit}`, accountId });
     const actionId = insertAction(db, req, { status: 'pending', accountId, targetLastAt: req.op === 'sendDM' || req.spec.sinceLastAt ? t.row.lastAt ?? '' : null }, now);
-    const held = takeLease(db, req.platformCode, actionId, now);
+    const held = takeLease(db, req.platformCode, actionId, now, req.spec.family);
     if (held) {
       finishAction(db, actionId, { status: 'rejected', reason: 'lease-busy', detail: `${PLATFORM_NAMES[req.platformCode]}正有别的写入方在写（到 ${held.expiresAt}）` }, now);
       return out({ status: 'rejected', reason: 'lease-busy', detail: `${PLATFORM_NAMES[req.platformCode]}正有别的写入方在写`, accountId, actionId });
     }
-    return { go: true, account, actionId, target: t.target };
+    return { go: true, account, actionId, target: t.target, commentDate: t.row.createdAt };
   });
   if (!start.go) return start;
 
@@ -358,10 +362,22 @@ export async function engageWrite(db, input, deps = {}) {
     const viaCap = req.op === 'sendDM' ? 'writeDmViaApi' : 'writeViaApi';
     const params = { op: req.op, uid: String(account.uid), nickname: account.nickname ?? null, text: req.text, target: start.target,
       writeVia: account.capabilities[viaCap] === true ? 'api' : 'dom' };
+    if (req.platformCode === 'Bili' && req.op === 'reply') params.commentDate = start.commentDate;
     if (req.spec.family === 'moderate') { delete params.text; params.selfUids = selfUids(db, req.platformCode); }
-    r = await runWriter({ account, params });
+    const markVcatPending = () => {
+      const { changes } = db.prepare(`UPDATE actions SET channel = 'vcat'
+        WHERE id = ? AND status = 'pending' AND EXISTS (
+          SELECT 1 FROM ${LEASE_TABLE} WHERE platformCode = ? AND holder = ? AND expiresAt > ?
+        )`).run(actionId, req.platformCode, actionId, iso(now()));
+      if (changes !== 1) throw new Error('小 V猫待发送记录或租约已失效');
+    };
+    r = await runWriter({ account, params, ...(req.platformCode === 'Bili' && req.spec.family === 'write' ? { markVcatPending } : {}) });
   } catch (e) { r = { ok: false, reason: 'threw', error: e?.message ?? String(e) }; }
   let res = classify(r, account);
+  if (req.platformCode === 'Bili' && req.spec.family === 'write') {
+    res = { ...res, channel: r?.result?.channel ?? r?.channel ?? 'maitian',
+      channelNote: r?.result?.channelNote ?? r?.channelNote };
+  }
   // 处置组：调过接口、回读又没确认生效的，一律 needs_readback（含接口报错），换 key 也不再调第二次
   if (req.spec.family === 'moderate' && res.status === 'failed' && res.sendAttempted) {
     res = { ...res, status: 'needs_readback', reason: 'send-error-unconfirmed', detail: `${res.detail ?? ''}；接口报错、回读也没确认生效，不再调，请人工去平台上看`.replace(/^；/, '') };
@@ -370,7 +386,7 @@ export async function engageWrite(db, input, deps = {}) {
   const fin = tx(db, () => {
     finishAction(db, actionId, res, now);
     dropLease(db, req.platformCode, actionId);
-    const ackedEvents = res.status === 'sent' ? ackFor(db, req, actionId, now) : [];
+    const ackedEvents = res.status === 'sent' ? ackFor(db, req, actionId, now, res.channel) : [];
     // 调用方没给 eventId 时，把这次回执的事件记进 actions（多个用逗号隔开）
     if (!req.eventId && ackedEvents.length) db.prepare('UPDATE actions SET eventId = ? WHERE id = ?').run(ackedEvents.join(','), actionId);
     const failedWrite = res.sendAttempted && (res.status === 'failed' || res.status === 'needs_readback');
