@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh">
+<head><meta charset="utf-8"><title>YouTube Studio 上传测试页</title></head>
+<body>
+<ytcp-uploads-dialog>
+  <button test-id="REVIEW">公开范围</button>
+  <section id="details">
+    <div id="textbox" contenteditable="true">測試影片</div>
+    <div id="textbox" contenteditable="true" style="white-space: pre-wrap">第一行
+第二行</div>
+    <tp-yt-paper-radio-button name="VIDEO_MADE_FOR_KIDS_MFK" aria-checked="false">是，内容面向儿童</tp-yt-paper-radio-button>
+    <tp-yt-paper-radio-button name="VIDEO_MADE_FOR_KIDS_NOT_MFK" aria-checked="false">不，内容不是面向儿童的</tp-yt-paper-radio-button>
+    <button id="toggle-button">显示更多</button>
+    <div id="advanced" hidden>
+      <button id="language-of-video">选择视频语言</button>
+      <div id="video-languages" hidden>
+        <tp-yt-paper-item>中文</tp-yt-paper-item>
+        <tp-yt-paper-item>英语</tp-yt-paper-item>
+      </div>
+    </div>
+    <div id="subtitles">
+      <button id="add-captions">添加字幕</button>
+      <div id="caption-editor" hidden>
+        <button id="caption-language">选择字幕语言</button>
+        <div id="caption-languages" hidden>
+          <tp-yt-paper-item>中文（台湾）</tp-yt-paper-item>
+          <tp-yt-paper-item>中文</tp-yt-paper-item>
+        </div>
+        <button id="upload-file" hidden>上传文件</button>
+        <button id="with-timing" hidden>带时间</button>
+        <button id="continue" disabled hidden>继续</button>
+        <input type="file" accept=".srt" hidden>
+        <button id="finish-caption" disabled hidden>完成</button>
+      </div>
+      <div id="caption-rows"></div>
+    </div>
+  </section>
+  <section id="visibility" hidden>
+    <div id="privacy-radios">
+      <tp-yt-paper-radio-button name="PUBLIC" aria-checked="false">公开</tp-yt-paper-radio-button>
+      <tp-yt-paper-radio-button name="UNLISTED" aria-checked="false">不公开</tp-yt-paper-radio-button>
+      <tp-yt-paper-radio-button name="PRIVATE" aria-checked="true">私享</tp-yt-paper-radio-button>
+    </div>
+    <button id="second-container-expand-button" aria-expanded="false">安排时间</button>
+    <button id="datepicker-trigger" hidden>2026年12月1日</button>
+    <button id="done-button">保存</button>
+  </section>
+  <button id="next-button">下一步</button>
+</ytcp-uploads-dialog>
+<script>
+const mode = new URLSearchParams(location.search).get('mode') || 'ok';
+const get = (id) => document.getElementById(id);
+const show = (id, yes = true) => get(id).toggleAttribute('hidden', !yes);
+const click = (id, listener) => get(id).addEventListener('click', listener);
+let doneClicks = 0;
+const files = [];
+
+function chooseLanguage(button, menu, onChoose = () => {}) {
+  click(button, () => show(menu));
+  for (const item of get(menu).children) {
+    item.addEventListener('click', () => {
+      get(button).textContent = item.textContent;
+      show(menu, false);
+      onChoose();
+    });
+  }
+}
+
+click('toggle-button', () => {
+  show('advanced');
+  get('toggle-button').textContent = '收起';
+});
+chooseLanguage('language-of-video', 'video-languages');
+chooseLanguage('caption-language', 'caption-languages', () => show('upload-file'));
+click('add-captions', () => {
+  if (get('language-of-video').textContent === '选择视频语言') return;
+  show('add-captions', false);
+  show('caption-editor');
+});
+click('upload-file', () => {
+  show('with-timing');
+  show('continue');
+});
+click('with-timing', () => get('continue').removeAttribute('disabled'));
+const fileInput = document.querySelector('input[type=file]');
+click('continue', () => fileInput.removeAttribute('hidden'));
+fileInput.addEventListener('change', () => {
+  files.push(...[...fileInput.files].map((file) => file.path || file.name));
+  show('finish-caption');
+  get('finish-caption').removeAttribute('disabled');
+});
+click('finish-caption', () => {
+  const row = document.createElement('div');
+  row.textContent = get('caption-language').textContent;
+  row.setAttribute('data-caption-language', row.textContent);
+  get('caption-rows').appendChild(row);
+  show('caption-editor', false);
+});
+
+const kids = [...get('details').querySelectorAll('tp-yt-paper-radio-button')];
+const privacy = [...get('privacy-radios').children];
+function select(radios, selected) {
+  for (const radio of radios) radio.setAttribute('aria-checked', String(radio === selected));
+}
+for (const radio of kids) radio.addEventListener('click', () => {
+  if (mode !== 'kids-stuck') select(kids, radio);
+});
+for (const radio of privacy) radio.addEventListener('click', () => {
+  select(privacy, radio);
+  get('done-button').textContent = radio.getAttribute('name') === 'PRIVATE' ? '保存' : '发布';
+});
+function openVisibility() {
+  if (!kids.some((r) => r.getAttribute('aria-checked') === 'true')) return;
+  show('details', false);
+  show('next-button', false);
+  show('visibility');
+}
+document.querySelector('button[test-id=REVIEW]').addEventListener('click', openVisibility);
+click('next-button', openVisibility);
+click('second-container-expand-button', () => {
+  get('second-container-expand-button').setAttribute('aria-expanded', 'true');
+  show('datepicker-trigger');
+});
+click('done-button', () => { doneClicks++; });
+
+if (mode === 'no-subtitle-button') get('add-captions').remove();
+if (mode === 'privacy-missing') get('privacy-radios').querySelector('[name=UNLISTED]').remove();
+if (mode === 'done-disabled') get('done-button').setAttribute('disabled', '');
+if (mode === 'layout-changed') document.querySelector('ytcp-uploads-dialog').replaceWith(document.createElement('main'));
+
+window.__probe = () => ({
+  doneClicks,
+  files: [...files],
+  visibility: privacy.find((r) => r.getAttribute('aria-checked') === 'true')?.getAttribute('name') ?? null,
+  videoLanguage: get('language-of-video')?.textContent ?? null,
+  kids: kids.find((r) => r.getAttribute('aria-checked') === 'true')?.getAttribute('name') ?? null,
+  captions: [...(get('caption-rows')?.children || [])].map((el) => el.textContent),
+});
+</script>
+</body>
+</html>
