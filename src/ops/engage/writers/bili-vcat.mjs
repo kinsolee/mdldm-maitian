@@ -1,6 +1,5 @@
 // 小 V猫只负责定位和触发发送。是否送达由 B 站页面回读确认。
 import { parseToolResultJson, upstreamCredentials } from '../../vcat-upstream.mjs';
-import { runWriterInSpace } from './index.mjs';
 
 const REPLY = 'vcat_reply_comment';
 const DM = 'vcat_send_message';
@@ -15,6 +14,7 @@ export const BILI_VCAT_TOOLS = Object.freeze({
 const TIMEOUT_MS = 20_000;
 const COMMENT_PAGES = 3;
 export const VCAT_BUDGET_MS = (2 * COMMENT_PAGES + 1) * TIMEOUT_MS;
+export const biliVcatEnabled = () => !['off', '0', 'false'].includes(process.env.MAITIAN_BILI_VCAT?.trim().toLowerCase());
 
 async function openUpstream(signal) {
   const [{ Client }, { StreamableHTTPClientTransport }, { url, token }] = await Promise.all([
@@ -76,7 +76,7 @@ function validateWrite(name, args, schema) {
     const rule = schema.properties[key];
     const cap = key === 'content' ? 500 : key === 'text' ? 1000 : Infinity;
     const value = args[key];
-    const length = typeof value === 'string' ? Array.from(value).length : 0;
+    const length = typeof value === 'string' ? value.length : 0;
     if (!length || !value.trim() || length < (rule.minLength ?? 1) || length > Math.min(rule.maxLength ?? Infinity, cap)) {
       throw new Error(`小 V猫写入参数无效（${key}）`);
     }
@@ -123,7 +123,7 @@ export function createBiliVcat({ open = openUpstream, timeoutMs = TIMEOUT_MS } =
           }
           try {
             const result = await client.callTool({ name, arguments: args }, undefined, { signal });
-            if (result?.isError) throw new Error();
+            assertLocationSuccess(result);
             return parseToolResultJson(result);
           } catch {
             throw new Error('小 V猫定位工具调用失败');
@@ -137,8 +137,23 @@ export function createBiliVcat({ open = openUpstream, timeoutMs = TIMEOUT_MS } =
   };
 }
 
+function assertLocationSuccess(payload) {
+  // 检查整个响应，避免用带失败标志的包装层或部分数据作定位依据。
+  const pending = [payload];
+  const seen = new Set();
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node || typeof node !== 'object' || seen.has(node)) continue;
+    seen.add(node);
+    if ((node.error != null && node.error !== false) || node.success === false || node.isError || node.ok === false) {
+      throw new Error('小 V猫定位返回错误');
+    }
+    for (const value of Object.values(node)) if (value && typeof value === 'object') pending.push(value);
+  }
+}
+
 function rowsOf(payload, key) {
-  if (payload?.error || payload?.success === false || payload?.ok === false) throw new Error('小 V猫定位返回错误');
+  assertLocationSuccess(payload);
   if (Array.isArray(payload)) return payload;
   const keys = [key, 'items', 'list', 'data'];
   for (const name of keys) {
@@ -154,7 +169,8 @@ async function locate(vcat, { op, uid, target, text, commentDate }) {
     const peer = target.peerUid;
     if (!peer || String(peer) !== String(target.conversationId)) throw new Error('私信会话身份不匹配');
     const sessionId = `${uid}|1|${peer}|0`;
-    rowsOf(await vcat.call(MESSAGES, { sessionId, uid, limit: 1, refresh: false }), 'messages');
+    const messages = rowsOf(await vcat.call(MESSAGES, { sessionId, uid, limit: 1, refresh: false }), 'messages');
+    if (!messages.length) throw new Error('小 V猫未定位到私信会话');
     return { name: DM, args: { sessionId, uid, text } };
   }
 
@@ -169,8 +185,8 @@ async function locate(vcat, { op, uid, target, text, commentDate }) {
   for (const search of keyword ? [{ keyword }, {}] : [{}]) {
     for (let page = 1; page <= COMMENT_PAGES; page++) {
       const rows = rowsOf(await vcat.call(COMMENTS, { ...filters, ...search, page }), 'comments');
-      if (rows.some((row) => row?.commentId === commentId && row.postId === workId)) {
-        return { name: REPLY, args: { uid, commentId, content: text } };
+      if (rows.some((row) => row?.commentId != null && row.postId != null && String(row.commentId) === String(commentId) && String(row.postId) === String(workId))) {
+        return { name: REPLY, args: { uid, commentId: String(commentId), content: text } };
       }
     }
   }
@@ -183,10 +199,10 @@ function withChannel(run, channelNote) {
     : { ...run, channel: 'maitian', channelNote };
 }
 
-export async function runBiliWrite({ account, params }, { runInSpace = runWriterInSpace, vcat = createBiliVcat(), runner } = {}) {
+export async function runBiliWrite({ account, params, markVcatPending }, { runInSpace, vcat = createBiliVcat(), runner }) {
   const run = (p) => runInSpace({ account, params: p }, { runner });
   const fallback = async (note) => withChannel(await run(params), note);
-  if (process.env.MAITIAN_BILI_VCAT === 'off') return fallback('小 V猫通道已关闭');
+  if (!biliVcatEnabled()) return fallback('小 V猫通道已关闭');
   if (params.op === 'reply' && params.target.parentId != null) return fallback('楼中楼');
 
   let tool;
@@ -196,8 +212,11 @@ export async function runBiliWrite({ account, params }, { runInSpace = runWriter
   try { prep = await run({ ...params, stage: 'prepare' }); } catch {
     prep = { ok: true, result: { blocked: 'precheck-error', detail: '准备 runner 出错' } };
   }
-  if (!prep.ok) return withChannel({ ...prep, sendAttempted: false }, '页面准备失败');
   const prepared = prep.result ?? {};
+  if (prep.sendAttempted === true || prepared.sendAttempted === true) {
+    return readAfterAttempt(run, params, prepared.ctx, 'maitian');
+  }
+  if (!prep.ok) return withChannel({ ...prep, sendAttempted: false }, '页面准备失败');
   if (prepared.blocked || prepared.loginLost || !prepared.ready || !prepared.ctx
       || prepared.uidSeen !== params.uid || prepared.ctx.me !== params.uid) {
     return withChannel({ ok: true, result: { ...prepared, sendAttempted: false } }, '页面准备未通过');
@@ -205,17 +224,30 @@ export async function runBiliWrite({ account, params }, { runInSpace = runWriter
   if (prepared.ctx.isSub) return fallback('页面识别为楼中楼');
 
   let attempted = false;
+  let markingPending = false;
   try {
-    await vcat.call(tool.name, tool.args, () => { attempted = true; });
+    await vcat.call(tool.name, tool.args, () => {
+      markingPending = true;
+      markVcatPending();
+      attempted = true;
+    });
   } catch (error) {
+    if (markingPending && !attempted) {
+      return withChannel({ ok: true, result: { blocked: 'precheck-error', sendAttempted: false,
+        detail: '写入前无法记录小 V猫通道' } }, '待发送记录不可用');
+    }
     if (!attempted) return fallback(error.message);
   }
+  return readAfterAttempt(run, params, prepared.ctx, 'vcat');
+}
+
+async function readAfterAttempt(run, params, ctx, channel) {
   let result;
   try {
-    const read = await run({ ...params, stage: 'readback', ctx: prepared.ctx });
+    const read = await run({ ...params, stage: 'readback', ctx });
     if (read.ok) result = read.result;
   } catch { /* 发送已尝试，runner 异常按待回读处理 */ }
   const readBack = result?.uidSeen === params.uid && result.readBack ? result.readBack
     : { found: false, count: 0, detail: result?.readBack?.detail ?? '回读 runner 失败或账号不匹配' };
-  return { ok: true, result: { uidSeen: result?.uidSeen ?? null, sendAttempted: true, readBack, channel: 'vcat' } };
+  return { ok: true, result: { uidSeen: result?.uidSeen ?? null, sendAttempted: true, readBack, channel } };
 }

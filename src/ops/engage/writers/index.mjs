@@ -12,6 +12,7 @@ export const MODERATE_FILES = { Bili: 'bili-moderate.mjs', Douyin: 'douyin-moder
 const MODERATE_OPS = new Set(['delete', 'block', 'deleteConversation']);
 // B站走接口，几秒就完；页面平台打开后台、切作品要 10 到 60 秒（S0）
 export const WRITE_TIMEOUT_MS = { Bili: 2 * 60_000, Douyin: 6 * 60_000, Channels: 6 * 60_000, XiaoHongShu: 6 * 60_000 };
+// 最坏路由包含两次页面 runner、六次定位查询和一次小 V猫写工具调用。
 export const LEASE_MS = { Bili: 2 * WRITE_TIMEOUT_MS.Bili + VCAT_BUDGET_MS };
 const SCRIPT = 'const m = await import(params.moduleUrl);\nreturn m.runInSpace(task, params);';
 
@@ -30,7 +31,7 @@ export async function runWriterInSpace({ account, params }, { runner } = {}) {
 
 export async function routeWriter(args, deps) {
   if (args.account.platformCode === 'Bili' && ['reply', 'sendDM'].includes(args.params.op)) {
-    return runBiliWrite(args, deps);
+    return runBiliWrite(args, { runInSpace: runWriterInSpace, ...deps });
   }
   return runWriterInSpace(args, deps);
 }

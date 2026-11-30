@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +9,7 @@ import { openOpsDb } from '../src/ops/db.mjs';
 import { ingestSnapshot } from '../src/ops/engage/store.mjs';
 import { engageWrite, LEASE_TABLE } from '../src/ops/engage/write.mjs';
 import { BILI_VCAT_TOOLS, createBiliVcat, VCAT_BUDGET_MS } from '../src/ops/engage/writers/bili-vcat.mjs';
+import { runBiliStage } from '../src/ops/engage/writers/bili.mjs';
 import { LEASE_MS, routeWriter, WRITE_TIMEOUT_MS } from '../src/ops/engage/writers/index.mjs';
 import { comment, conv, freshDb, tmpDbFile, MIN, T0 } from './helpers/engage-fixtures.mjs';
 
@@ -31,8 +33,8 @@ function fakeUpstream(options = {}) {
   const client = {
     async callTool({ name, arguments: args }) {
       calls.push({ name, args });
-      if (name === COMMENTS) return { structuredContent: { comments: options.comments?.(args) ?? [MATCH] } };
-      if (name === MESSAGES) return { structuredContent: { messages: [] } };
+      if (name === COMMENTS) return options.commentResult ?? { structuredContent: options.commentPayload ?? { comments: options.comments?.(args) ?? [MATCH] } };
+      if (name === MESSAGES) return { structuredContent: options.messagePayload ?? { messages: [{ text: '在吗' }] } };
       return options.write ? options.write() : { content: [{ type: 'text', text: '任意内容' }] };
     },
     async listTools() { lists.push(true); return options.list ? options.list() : { tools: schemas }; },
@@ -71,11 +73,12 @@ function setup(t, upstreamOptions, runOptions = {}) {
   const fake = fakeUpstream(upstreamOptions);
   const calls = [];
   const now = () => T0 + 2 * MIN;
-  const run = (input = request) => engageWrite(db, input, {
-    now, notify: async () => true,
+  const run = (input = request, clock = now) => engageWrite(db, input, {
+    now: clock, notify: async () => true,
     runWriter: (args) => routeWriter(args, { vcat: fake.vcat, runner: async ({ params }) => {
       calls.push(params);
       runOptions.inspect?.(params, db);
+      if (runOptions.api && params.stage) return { ok: true, result: await runBiliStage(runOptions.api, params) };
       if (params.stage === 'prepare') return runOptions.prepare ?? {
         ok: true, result: { uidSeen: ME, ready: true, ctx: { me: ME, isSub: false } },
       };
@@ -84,7 +87,7 @@ function setup(t, upstreamOptions, runOptions = {}) {
     } }),
   });
   const action = (id) => db.prepare('SELECT * FROM actions WHERE id = ?').get(id);
-  return { db, fake, calls, run, action, stages: () => calls.map(({ stage }) => stage) };
+  return { db, file, fake, calls, run, action, stages: () => calls.map(({ stage }) => stage) };
 }
 
 test('T1 小 V猫评论和私信成功，回读确认并记录通道与回执', async (t) => {
@@ -124,6 +127,7 @@ test('T2 写工具调用前明确失败，回落且记录原因', async (t) => {
     ['schema 不匹配', { list: () => ({ tools: [schema(REPLY, ['uid', 'commentId'])] }) }, /schema 不匹配/, ['prepare', undefined]],
     ['评论未命中', { comments: () => [] }, /未定位到评论/, [undefined]],
     ['正文超限', {}, /参数无效/, ['prepare', undefined], { ...request, text: '长'.repeat(600) }],
+    ['UTF-16 正文超限', {}, /参数无效/, ['prepare', undefined], { ...request, text: '😀'.repeat(251) }],
     ['listTools 超时后晚到', { timeoutMs: 15, list: () => new Promise((resolve) => setTimeout(() => resolve({ tools: schemas }), 40)) },
       /超时/, ['prepare', undefined]],
   ];
@@ -182,12 +186,17 @@ test('T4 楼中楼与关闭开关走原通道', async (t) => {
   assert.deepEqual(page.stages(), ['prepare', undefined]);
 
   const previous = process.env.MAITIAN_BILI_VCAT;
-  process.env.MAITIAN_BILI_VCAT = 'off';
   try {
-    const off = setup(t);
-    assert.equal((await off.run()).channel, 'maitian');
-    assert.equal(off.fake.connections.length, 0);
-    assert.deepEqual(off.stages(), [undefined]);
+    for (const value of ['off', 'OFF', '0', 'FaLsE']) {
+      process.env.MAITIAN_BILI_VCAT = value;
+      const off = setup(t, {}, { inspect: (_, db) => {
+        const lease = db.prepare(`SELECT acquiredAt, expiresAt FROM ${LEASE_TABLE} WHERE platformCode = 'Bili'`).get();
+        assert.equal(Date.parse(lease.expiresAt) - Date.parse(lease.acquiredAt), WRITE_TIMEOUT_MS.Bili + 2 * MIN);
+      } });
+      assert.equal((await off.run()).channel, 'maitian');
+      assert.equal(off.fake.connections.length, 0);
+      assert.deepEqual(off.stages(), [undefined]);
+    }
   } finally {
     if (previous === undefined) delete process.env.MAITIAN_BILI_VCAT;
     else process.env.MAITIAN_BILI_VCAT = previous;
@@ -281,4 +290,170 @@ test('T11 B 站写入租约覆盖两次 runner、小 V猫预算和 grace', async
   assert.equal(held.holder, result.actionId);
   assert.equal(Date.parse(held.expiresAt) - Date.parse(held.acquiredAt), LEASE_MS.Bili + 2 * MIN);
   assert.equal(s.db.prepare(`SELECT count(*) n FROM ${LEASE_TABLE}`).get().n, 0);
+});
+
+function stageApi(read) {
+  return {
+    sleep: async () => {},
+    async get(url) {
+      const u = new URL(url);
+      if (u.pathname.endsWith('/nav')) return { code: 0, data: { isLogin: true, mid: ME } };
+      if (u.pathname.endsWith('/view')) return { code: 0, data: { aid: '555' } };
+      return { code: 0, data: read(u) };
+    },
+  };
+}
+
+test('R1 评论短页漏掉我的直接回复，准备拦截且写工具零次', async (t) => {
+  const api = stageApi(() => ({
+    page: { count: 2 }, root: { rpid: 'r1', rcount: 2 },
+    // 缓存页面漏掉了第二条，那条是我的直接回复。
+    replies: [{ rpid: 'peer', parent: 'r1', mid: '9001' }],
+  }));
+  const s = setup(t, {}, { api });
+  const out = await s.run();
+  assert.deepEqual([out.status, out.reason, s.fake.writes().length], ['failed', 'thread-incomplete', 0]);
+  assert.deepEqual(s.stages(), ['prepare']);
+});
+
+test('R1 评论回读短页虽有一条匹配，整楼缺条仍需回读', async (t) => {
+  let attempted = false;
+  const api = stageApi(() => ({
+    page: { count: attempted ? 2 : 0 }, root: { rpid: 'r1', rcount: attempted ? 2 : 0 },
+    replies: attempted ? [{ rpid: 'mine', parent: 'r1', mid: ME, content: { message: request.text } }] : [],
+  }));
+  const s = setup(t, { write: () => { attempted = true; } }, { api });
+  const out = await s.run();
+  assert.deepEqual([out.status, out.reason], ['needs_readback', 'readback-missing']);
+  assert.equal(s.fake.writes().length, 1);
+});
+
+function pagedDm({ stuck = false, duplicate = true } = {}) {
+  const cursors = [];
+  let attempted = false;
+  const history = Array.from({ length: 22 }, (_, i) => {
+    const seq = i + 10;
+    const mine = seq === 31 || (duplicate && seq === 11);
+    return { msg_seqno: String(seq), sender_uid: mine ? ME : '777', msg_type: 1, content: JSON.stringify({ content: mine ? dmRequest.text : '在吗' }) };
+  }).reverse();
+  const api = stageApi((url) => {
+    if (!attempted) return { messages: history.slice(-1), has_more: 0 };
+    const cursor = url.searchParams.get('end_seqno');
+    cursors.push(cursor);
+    const rows = cursor && !stuck ? history.filter((m) => Number(m.msg_seqno) < Number(cursor)) : history;
+    return { messages: rows.slice(0, 20), has_more: rows.length > 20 ? 1 : 0 };
+  });
+  return { api, cursors, write: () => { attempted = true; } };
+}
+
+test('R2 私信跨页找到两条同文，不误记 sent', async (t) => {
+  const { api, cursors, write } = pagedDm();
+  const s = setup(t, { write }, { api });
+  const out = await s.run(dmRequest);
+  assert.deepEqual([out.status, out.reason, out.readBack.count], ['needs_readback', 'readback-count', 2]);
+  assert.deepEqual(cursors, [null, '12']);
+  assert.equal(s.fake.writes().length, 1);
+});
+
+test('R2 私信游标不推进时保留 needs_readback，覆盖基线且唯一时确认 sent', async (t) => {
+  for (const [opts, expected] of [[{ stuck: true }, 'needs_readback'], [{ duplicate: false }, 'sent']]) {
+    const { api, write } = pagedDm(opts);
+    const s = setup(t, { write }, { api });
+    assert.equal((await s.run(dmRequest)).status, expected);
+    assert.equal(s.fake.writes().length, 1);
+  }
+});
+
+test('R3 多层定位失败标志及空私信消息均在写工具前回落', async (t) => {
+  const cases = [
+    ['会话不存在', { messagePayload: { data: { success: false, error: 'session not found', messages: [] } } }, dmRequest],
+    ['空消息', { messagePayload: { messages: [] } }, dmRequest],
+    ['嵌套 isError', { commentPayload: { comments: [MATCH], data: { flags: { isError: true } } } }, request],
+    ['嵌套 error', { messagePayload: { data: { error: 'failed', messages: [{}] } } }, dmRequest],
+    ['嵌套 success:false', { commentPayload: { data: { success: false, comments: [MATCH] } } }, request],
+    ['工具外层 error', { commentResult: { error: 'failed', structuredContent: { comments: [MATCH] } } }, request],
+  ];
+  for (const [name, payload, input] of cases) {
+    await t.test(name, async (t) => {
+      const s = setup(t, payload);
+      assert.equal((await s.run(input)).channel, 'maitian');
+      assert.equal(s.fake.writes().length, 0);
+      assert.deepEqual(s.stages(), [undefined]);
+    });
+  }
+});
+
+test('R4 写工具收到请求时通道已入库，进程退出后回收保留 vcat', async (t) => {
+  const s = setup(t);
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { openOpsDb } from ${JSON.stringify(new URL('../src/ops/db.mjs', import.meta.url).href)};
+    import { engageWrite } from ${JSON.stringify(new URL('../src/ops/engage/write.mjs', import.meta.url).href)};
+    import { createBiliVcat } from ${JSON.stringify(new URL('../src/ops/engage/writers/bili-vcat.mjs', import.meta.url).href)};
+    import { routeWriter } from ${JSON.stringify(new URL('../src/ops/engage/writers/index.mjs', import.meta.url).href)};
+    const db = openOpsDb(${JSON.stringify(s.file)});
+    const vcat = createBiliVcat({ open: async () => ({
+      close() {},
+      async listTools() { return { tools: ${JSON.stringify(schemas)} }; },
+      async callTool({ name }) {
+        if (name === '${COMMENTS}') return { structuredContent: { comments: [${JSON.stringify(MATCH)}] } };
+        if (name !== '${REPLY}') process.exit(99);
+        process.exit(42);
+      },
+    }) });
+    await engageWrite(db, ${JSON.stringify(request)}, {
+      now: () => ${T0 + 2 * MIN}, notify: async () => true,
+      runWriter: (args) => routeWriter(args, { vcat, runner: async ({ params }) => {
+        if (params.stage !== 'prepare') process.exit(98);
+        return { ok: true, result: { uidSeen: '${ME}', ready: true, ctx: { me: '${ME}' } } };
+      } }),
+    });
+  `], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(child.status, 42, child.stderr);
+  const pending = s.db.prepare("SELECT id, status, channel FROM actions WHERE idempotencyKey = ?").get(request.idempotencyKey);
+  const out = await s.run(request, () => T0 + 40 * MIN);
+  const recovered = s.action(pending.id);
+  assert.deepEqual([pending.status, pending.channel, recovered.status, recovered.channel, recovered.sendAttempted],
+    ['pending', 'vcat', 'needs_readback', 'vcat', 1]);
+  assert.equal(out.reason, 'previous-needs-readback');
+  assert.equal(s.fake.writes().length, 0);
+});
+
+test('R5 单独 import bili-vcat.mjs 可加载且不依赖 writer index', () => {
+  const moduleUrl = new URL('../src/ops/engage/writers/bili-vcat.mjs', import.meta.url);
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import { createBiliVcat } from ${JSON.stringify(moduleUrl.href)}; createBiliVcat();`], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(child.status, 0, child.stderr);
+  assert.doesNotMatch(fs.readFileSync(moduleUrl, 'utf8'), /['"]\.\/index\.mjs['"]/);
+});
+
+test('R6 评论定位对比字符串 ID，写工具收到字符串 commentId', async () => {
+  const fake = fakeUpstream({ comments: () => [{ commentId: 101, postId: 42 }] });
+  const outcome = await routeWriter({
+    account: ACCOUNT, markVcatPending() {},
+    params: { op: 'reply', uid: ME, text: '谢谢', commentDate: new Date(T0).toISOString(),
+      target: { commentId: '101', workId: '42', parentId: null } },
+  }, { vcat: fake.vcat, runner: async ({ params }) => ({ ok: true, result: params.stage === 'prepare'
+    ? { uidSeen: ME, ready: true, ctx: { me: ME } }
+    : SENT }) });
+  assert.equal(outcome.result.channel, 'vcat');
+  assert.deepEqual(fake.writes(), [{ name: REPLY, args: { uid: ME, commentId: '101', content: '谢谢' } }]);
+});
+
+test('R7 prepare 报告已尝试发送时只回读，不再写入或回落', async (t) => {
+  const s = setup(t, {}, {
+    prepare: { ok: true, result: { uidSeen: ME, sendAttempted: true, blocked: 'precheck-error' } },
+    readback: () => ({ ok: false, reason: 'timeout' }),
+  });
+  const out = await s.run();
+  assert.deepEqual([out.status, out.channel, out.sendAttempted], ['needs_readback', 'maitian', true]);
+  assert.deepEqual(s.stages(), ['prepare', 'readback']);
+  assert.equal(s.fake.writes().length, 0);
+});
+
+test('R8 写前租约丢失时停止，不调写工具也不回落', async (t) => {
+  const s = setup(t, {}, { inspect: (_, db) => db.exec(`DELETE FROM ${LEASE_TABLE}`) });
+  const out = await s.run();
+  assert.deepEqual([out.status, out.reason, out.sendAttempted], ['failed', 'precheck-error', false]);
+  assert.deepEqual(s.stages(), ['prepare']);
+  assert.equal(s.fake.writes().length, 0);
 });

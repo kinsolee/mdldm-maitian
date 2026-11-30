@@ -10,6 +10,7 @@ import { ENGAGE_PLATFORMS } from '../../daemon/schedule.mjs';
 import { splitId } from './ids.mjs';
 import { ackEvent } from './query.mjs';
 import { redact } from './redact.mjs';
+import { biliVcatEnabled } from './writers/bili-vcat.mjs';
 import { routeWriter, LEASE_MS, WRITE_TIMEOUT_MS } from './writers/index.mjs';
 import { MOD_OPS, MOD_CAPS, MOD_ROUND_LIMIT, modSupported, modUnsupportedDetail, resolveBlockTarget, loadModTarget, selfTarget, modEventMatches, modAckSubject, modPrecheck, modTargetAccount, selfUids } from './moderate.mjs';
 
@@ -112,7 +113,7 @@ function insertAction(db, req, fields, now) {
 }
 
 function finishAction(db, id, o, now) {
-  db.prepare('UPDATE actions SET status = ?, reason = ?, detail = ?, sendAttempted = ?, readBack = ?, finishedAt = ?, channel = ?, channelNote = ? WHERE id = ?')
+  db.prepare('UPDATE actions SET status = ?, reason = ?, detail = ?, sendAttempted = ?, readBack = ?, finishedAt = ?, channel = coalesce(?, channel), channelNote = ? WHERE id = ?')
     .run(o.status, o.reason ?? null, o.detail ?? null, o.sendAttempted ? 1 : 0, o.readBack ? JSON.stringify(o.readBack) : null, iso(now()), o.channel ?? null, o.channelNote ?? null, id);
 }
 
@@ -165,11 +166,13 @@ function reclaimStale(db, now) {
 
 function takeLease(db, platformCode, holder, now, family) {
   const at = now();
+  const extended = platformCode === 'Bili' && family === 'write' && biliVcatEnabled();
+  const timeout = extended ? LEASE_MS.Bili : WRITE_TIMEOUT_MS[platformCode];
   const cur = db.prepare(`SELECT * FROM ${LEASE_TABLE} WHERE platformCode = ?`).get(platformCode);
   if (cur && Date.parse(cur.expiresAt) > at) return cur;
   db.prepare(`INSERT INTO ${LEASE_TABLE} (platformCode, holder, acquiredAt, expiresAt) VALUES (?, ?, ?, ?)
     ON CONFLICT(platformCode) DO UPDATE SET holder = excluded.holder, acquiredAt = excluded.acquiredAt, expiresAt = excluded.expiresAt`)
-    .run(platformCode, holder, iso(at), iso(at + ((family === 'write' ? LEASE_MS[platformCode] : undefined) ?? WRITE_TIMEOUT_MS[platformCode]) + LEASE_GRACE_MS));
+    .run(platformCode, holder, iso(at), iso(at + timeout + LEASE_GRACE_MS));
   return null;
 }
 const dropLease = (db, platformCode, holder) => db.prepare(`DELETE FROM ${LEASE_TABLE} WHERE platformCode = ? AND holder = ?`).run(platformCode, holder);
@@ -361,7 +364,14 @@ export async function engageWrite(db, input, deps = {}) {
       writeVia: account.capabilities[viaCap] === true ? 'api' : 'dom' };
     if (req.platformCode === 'Bili' && req.op === 'reply') params.commentDate = start.commentDate;
     if (req.spec.family === 'moderate') { delete params.text; params.selfUids = selfUids(db, req.platformCode); }
-    r = await runWriter({ account, params });
+    const markVcatPending = () => {
+      const { changes } = db.prepare(`UPDATE actions SET channel = 'vcat'
+        WHERE id = ? AND status = 'pending' AND EXISTS (
+          SELECT 1 FROM ${LEASE_TABLE} WHERE platformCode = ? AND holder = ? AND expiresAt > ?
+        )`).run(actionId, req.platformCode, actionId, iso(now()));
+      if (changes !== 1) throw new Error('小 V猫待发送记录或租约已失效');
+    };
+    r = await runWriter({ account, params, ...(req.platformCode === 'Bili' && req.spec.family === 'write' ? { markVcatPending } : {}) });
   } catch (e) { r = { ok: false, reason: 'threw', error: e?.message ?? String(e) }; }
   let res = classify(r, account);
   if (req.platformCode === 'Bili' && req.spec.family === 'write') {
