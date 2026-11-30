@@ -8,5 +8,6 @@
   "scripts": { "test": "node --test test/" },
   "bin": { "maitian": "src/hub.mjs" },
   "dependencies": { "@modelcontextprotocol/sdk": "^1.32.2" },
+  "devDependencies": { "linkedom": "^0.18.15" },
   "repository": { "type": "git", "url": "https://github.com/CzzzzzzJ/mdldm-maitian.git" }
 }
