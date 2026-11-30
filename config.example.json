@@ -40,5 +40,22 @@
     "url": "飞书多维表格看板地址（可选，不用就删掉 board 整块）",
     "baseToken": "多维表格 base token",
     "tables": { "episodes": "tblxxx", "tasks": "tblxxx", "daily": "tblxxx", "site": "tblxxx", "channels": "tblxxx" }
+  },
+
+  "youtubeSync": {
+    "upload": false,
+    "visibility": "UNLISTED",
+    "madeForKids": false,
+    "minSeconds": 180,
+    "maxPerRun": 1,
+    "biliUid": "478358005",
+    "ledgerDirs": [
+      "~/Documents/OPC-vault/10.个人IP/创作/成品",
+      "~/Documents/OPC-vault/10.个人IP/创作/草稿"
+    ],
+    "captionLanguage": "中文（台湾）",
+    "videoLanguage": "中文",
+    "descFooter": "",
+    "packDirPattern": "{date}-{bvid}-youtube"
   }
 }
