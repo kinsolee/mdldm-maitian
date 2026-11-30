@@ -82,10 +82,11 @@ export function makeBiliSource({ fetchImpl = fetch, execFileImpl = exec, tmpDir 
 
   return {
     async view(bvid) {
-      const { duration, cid, pic, dimension, title, desc, pubdate, tag, tags } = await request('/x/web-interface/view', bvid);
+      const { duration, cid, pic, dimension, title, desc, pubdate, tag, tags, owner, state } = await request('/x/web-interface/view', bvid);
       if (!Number.isSafeInteger(duration) || duration <= 0 || !Number.isFinite(pubdate) || !title) throw new Error('B 站作品详情缺时长、标题或日期');
       const cover = typeof pic === 'string' ? pic.replace(/^http:\/\//i, 'https://').replace(/^\/\//, 'https://') : pic;
-      return { durationSec: duration, cid, pic: cover, dimension, title, desc, pubdate, tags: [...tagNames(tags), ...tagNames(tag)] };
+      return { durationSec: duration, cid, pic: cover, dimension, title, desc, pubdate,
+        uid: String(owner?.mid ?? ''), published: state === 0, tags: [...tagNames(tags), ...tagNames(tag)] };
     },
     async tags(bvid) {
       return tagNames(await request('/x/tag/archive/tags', bvid));

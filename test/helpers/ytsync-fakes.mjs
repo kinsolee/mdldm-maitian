@@ -11,7 +11,7 @@ import { ensureYtSyncTables, getRow } from '../../src/ytsync/store.mjs';
 import { makeFakeCdp } from './fake-cdp.mjs';
 
 export const bv = (n = 1) => 'BV' + String(n).padStart(10, '0');
-export const published = '不公开 2026年12月3日 https://youtu.be/fake-video1';
+export const published = { videoId: 'fake-video1', visibility: 'UNLISTED', published: true };
 
 const date = (bvid) => `2026-12-${bvid.slice(-2)}`;
 const title = (bvid) => `测试视频 ${bvid.slice(-2)}`;
@@ -29,7 +29,7 @@ export async function makeUploadFixture(t, { config = {}, mode, rows = [[]], bat
   });
   ensureWorksTables(db);
   ensureYtSyncTables(db);
-  const cfg = loadYtSyncConfig({ youtubeSync: { upload: true, ledgerDirs: [ledgerDir], ...config } });
+  const cfg = loadYtSyncConfig({ youtubeSync: { upload: true, since: '2026-12-01', ledgerDirs: [ledgerDir], ...config } });
   const calls = { driver: [], titles: [], notifications: [], sleeps: [], downloads: [], transitions: [] };
   const cdp = makeFakeCdp(mode);
   cdp.sleep = async (ms) => { calls.sleeps.push(ms); };
@@ -72,9 +72,10 @@ export async function makeUploadFixture(t, { config = {}, mode, rows = [[]], bat
         return [tab];
       },
     },
-    async ytRows(ytTitle) {
+    async searchStudio(_driver, ytTitle) {
       calls.titles.push(ytTitle);
-      return rows[Math.min(calls.titles.length, rows.length) - 1];
+      const page = rows[Math.min(calls.titles.length, rows.length) - 1];
+      return page ? { status: 'complete', rows: page.map((row) => ({ title: ytTitle, ...row })) } : { status: 'unknown' };
     },
     notify: async (message) => { calls.notifications.push(message); },
     log: (entry) => { calls.transitions.push(entry); },
@@ -83,7 +84,7 @@ export async function makeUploadFixture(t, { config = {}, mode, rows = [[]], bat
     source: {
       async view(bvid) {
         return {
-          title: title(bvid), durationSec: 180, cid: 1, desc: '第一行\n第二行',
+          title: title(bvid), durationSec: 180, cid: 1, desc: '第一行\n第二行', uid: cfg.biliUid, published: true,
           pic: 'https://example.test/cover.jpg', pubdate: Date.parse(`${date(bvid)}T12:00:00+08:00`) / 1000,
         };
       },
@@ -105,9 +106,9 @@ export async function makeUploadFixture(t, { config = {}, mode, rows = [[]], bat
     deps: seed, db, dir, calls,
     batches: () => calls.driver.filter(Array.isArray).map(([, bvid]) => bvid),
     probe: () => cdp.evaluate(tab, 'window.__probe()'),
-    async note(bvid, state) {
+    async note(bvid, state, platforms = 'platforms: [B站]') {
       const file = path.join(ledgerDir, bvid + '.md');
-      const content = `---\ntitle: 口播视频：${title(bvid)}\npublished: ${date(bvid)}\nplatforms: [B站]\n${state ? `youtube: ${state}\n` : ''}---\n正文原封保留。\n`;
+      const content = `---\ntitle: 口播视频：${title(bvid)}\npublished: ${date(bvid)}\n${platforms}\n${state ? `youtube: ${state}\n` : ''}---\n正文原封保留。\n`;
       await fs.writeFile(file, content);
       return file;
     },

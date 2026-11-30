@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { acquireRoundLock } from '../daemon/round-lock.mjs';
 import { opsDbPath, ROOT } from '../ops/paths.mjs';
-import { loadYtSyncConfig } from './config.mjs';
+import { loadYtSyncConfig, requirePackSince } from './config.mjs';
+import { acquireYtSyncLock } from './lock.mjs';
 import { ensureYtSyncTables, getRow, listRows, transition } from './store.mjs';
 import { isBvid, makeBiliSource } from './bili-source.mjs';
 import { scanLedger } from './ledger.mjs';
@@ -55,7 +55,7 @@ function status(bvid) {
 
 function reset(db, bvid) {
   const row = getRow(db, bvid);
-  if (!row?.packDir || !transition(db, bvid, resettable, 'packed', { reason: null, ytUrl: null }, '人工确认 Studio 无该视频或草稿')) {
+  if (!row?.packDir || !transition(db, bvid, resettable, 'packed', { reason: null, ytUrl: null, studioVideoId: null }, '人工确认 Studio 无该视频或草稿')) {
     throw new Error('只有带上传包的 uploading、filled 或 failed-unknown 记录可重置');
   }
   return { bvid, status: 'packed' };
@@ -76,23 +76,30 @@ async function main([command, ...args]) {
   const config = fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(configFile, 'utf8')) : {};
   const cfg = loadYtSyncConfig(config);
   if (command === 'upload' || command === 'submit') requireUploadEnabled(cfg);
+  if (['pack', 'scan', 'run'].includes(command)) requirePackSince(cfg);
   const target = command === 'pack' && out ? out : config.rootPath;
   const rootPath = target ? resolvePath(target) : undefined;
   if (!['reset', 'probe'].includes(command) && !rootPath) throw new Error('请设置 config.json 的 rootPath，或给 pack 传入 --out');
 
-  const lock = acquireRoundLock(path.join(dataDir, 'ytsync.lock'));
+  const lock = acquireYtSyncLock(path.join(dataDir, 'ytsync.lock'));
   if (!lock) throw new Error('已有 ytsync 正在运行');
   let db;
   let drv;
+  let live;
+  let batchTimedOut = false;
+  const onBatchTimeout = () => { batchTimedOut = true; };
+  const notify = async (message) => (await import('../feishu.mjs')).notify(message);
   const loadUpload = async () => {
-    if (!path.isAbsolute(config.rootPath)) throw new Error('直连插件要求 config.json 的 rootPath 使用绝对路径');
+    if (live) return live;
+    if (!config.rootPath || !path.isAbsolute(config.rootPath)) throw new Error('直连插件要求 config.json 的 rootPath 使用绝对路径');
     drv = await import('../driver.mjs');
     const { makeLiveCdp } = await import('./cdp-live.mjs');
-    return {
-      drv, cdp: makeLiveCdp(drv, config.pluginDir),
-      ytRows: async (title) => (await import('../checks.mjs')).ytRows(title),
-      notify: async (message) => (await import('../feishu.mjs')).notify(message),
-    };
+    live = { drv, cdp: await makeLiveCdp(drv, config) };
+    return live;
+  };
+  const printUpload = (result) => {
+    if (batchTimedOut) fs.writeSync(1, JSON.stringify(result, null, 2) + '\n');
+    else print(result);
   };
 
   try {
@@ -105,9 +112,11 @@ async function main([command, ...args]) {
       return 0;
     }
 
-    db = new DatabaseSync(command === 'pack' && out ? ':memory:' : opsDbPath());
-    db.exec('PRAGMA busy_timeout=5000');
-    ensureYtSyncTables(db);
+    if (command !== 'pack' || !out) {
+      db = new DatabaseSync(opsDbPath());
+      db.exec('PRAGMA busy_timeout=5000');
+      ensureYtSyncTables(db);
+    }
     if (command === 'reset') {
       print(reset(db, bvid));
       return 0;
@@ -120,8 +129,8 @@ async function main([command, ...args]) {
       if (row?.status !== expected) throw new Error(`${bvid} 的状态必须是 ${expected}，目前为 ${row?.status ?? '无记录'}`);
       const stopBeforeSubmit = flag === '--stop-before-submit';
       const run = command === 'submit' ? submitFilled : uploadOne;
-      const result = await run(bvid, { ...deps, ...await loadUpload(), stopBeforeSubmit });
-      print({ bvid, ...result });
+      const result = await run(bvid, { ...deps, loadUpload, notify, onBatchTimeout, stopBeforeSubmit });
+      printUpload({ bvid, ...result });
       return uploadOk.has(result.status) || (stopBeforeSubmit && result.reason === '按 --stop-before-submit 停在提交前') ? 0 : 1;
     }
 
@@ -139,11 +148,15 @@ async function main([command, ...args]) {
       print(results);
       return results.every((result) => packOk.has(result.status)) ? 0 : 1;
     }
-    const result = await runOnce({ ...packDeps, loadUpload });
-    print(result);
+    const result = await runOnce({ ...packDeps, loadUpload, notify, onBatchTimeout });
+    printUpload(result);
     return result.packed.every((item) => packOk.has(item.status))
       && result.uploads.every((item) => uploadOk.has(item.status)) ? 0 : 1;
   } finally {
+    if (batchTimedOut) {
+      // runBatch 无取消接口。退出前持有锁，防止仍在运行的插件与下一轮重叠。
+      try { await drv?.close(); } finally { process.exit(1); }
+    }
     try {
       await drv?.close();
     } finally {

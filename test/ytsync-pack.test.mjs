@@ -15,6 +15,7 @@ import { ensureYtSyncTables, getRow, insertRow } from '../src/ytsync/store.mjs';
 const bv = (n) => 'BV' + String(n).padStart(10, '0');
 const caption = '1\n00:00:01,000 --> 00:00:03,000\n软件剪视频\n';
 const view = {
+  uid: '478358005', published: true,
   title: '怎样用软件剪视频｜软件、教程', desc: '软件<教程>', durationSec: 180, cid: 123,
   tags: ['软件', '影片剪辑'],
   pubdate: Date.parse('2026-12-02T01:30:00+08:00') / 1000, pic: 'https://i0.hdslb.com/example.jpg',
@@ -138,6 +139,22 @@ test('无公共原片与台账字幕时走匿名 yt-dlp 路径', async (t) => {
   assert.deepEqual(ctx.calls.slice(0, 3), [['view', bv(1)], ['ai-srt', bv(1)], ['yt-dlp', bv(1)]]);
 });
 
+test('隔离样例 pack --out 的打包入口允许其他账号或旧作品，正式队列空白', async (t) => {
+  const ctx = await setup(t);
+  ctx.source.view = async () => ({ ...view, uid: '99', pubdate: Date.parse('2026-11-30T12:00:00+08:00') / 1000 });
+  const result = await packOne(bv(1), { ...ctx, db: undefined });
+  assert.equal(result.status, 'packed');
+  assert.equal(getRow(ctx.db, bv(1)), undefined);
+  assert.ok((await fs.stat(path.join(result.packDir, 'publish.json'))).isFile());
+});
+
+test('作品详情无法验证资格时不写正式队列', async (t) => {
+  const ctx = await setup(t);
+  ctx.source.view = async () => { throw new Error('公开接口超时'); };
+  assert.deepEqual(await packOne(bv(1), ctx), { status: 'pack-failed', reason: '公开接口超时' });
+  assert.equal(getRow(ctx.db, bv(1)), undefined);
+});
+
 test('下载失败、非 faststart 或时长差超过 2 秒均不产出包，3 次后不再尝试', async (t) => {
   const ctx = await setup(t);
   ctx.add([{ postId: bv(1) }]);
@@ -173,6 +190,8 @@ test('公开 B 站接口不带凭据，yt-dlp 忽略本机配置和账号 cookie
   });
   const detail = await source.view(bv(1));
   assert.equal(detail.pic, 'https://i0.hdslb.com/example.jpg');
+  assert.equal(detail.uid, '478358005');
+  assert.equal(detail.published, true);
   assert.deepEqual(detail.tags, ['软件剪辑']);
   assert.deepEqual(await source.tags(bv(1)), ['软件']);
   assert.equal(await source.tryAiSubtitle(bv(1), path.join(tmpDir, 'sub.srt')), null);

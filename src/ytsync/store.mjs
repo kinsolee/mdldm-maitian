@@ -2,7 +2,8 @@ export const RETRYABLE = Object.freeze(['no-subtitle', 'pack-failed']);
 export const NEVER_AUTO = Object.freeze(['uploading', 'filled', 'failed-unknown', 'uploaded', 'exists']);
 
 export function ensureYtSyncTables(db) {
-  db.exec(`
+  transaction(db, () => {
+    db.exec(`
 CREATE TABLE IF NOT EXISTS yt_sync (
   bvid TEXT PRIMARY KEY,
   uid TEXT NOT NULL,
@@ -11,7 +12,7 @@ CREATE TABLE IF NOT EXISTS yt_sync (
     'short', 'ledger-published', 'no-subtitle', 'pack-failed', 'packed',
     'uploading', 'filled', 'uploaded', 'exists', 'failed-unknown')),
   reason TEXT, packDir TEXT, ledgerPath TEXT,
-  ytTitle TEXT, ytUrl TEXT, visibility TEXT,
+  ytTitle TEXT, ytUrl TEXT, visibility TEXT, studioVideoId TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
   createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
 );
@@ -19,9 +20,13 @@ CREATE TABLE IF NOT EXISTS yt_sync_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, bvid TEXT NOT NULL,
   action TEXT NOT NULL, fromStatus TEXT, toStatus TEXT, detail TEXT
 );`);
+    if (!db.prepare('PRAGMA table_info(yt_sync)').all().some(({ name }) => name === 'studioVideoId')) {
+      db.exec('ALTER TABLE yt_sync ADD COLUMN studioVideoId TEXT');
+    }
+  });
 }
 
-const fields = ['title', 'postTime', 'durationSec', 'dimension', 'reason', 'packDir', 'ledgerPath', 'ytTitle', 'ytUrl', 'visibility', 'attempts'];
+const fields = ['title', 'postTime', 'durationSec', 'dimension', 'reason', 'packDir', 'ledgerPath', 'ytTitle', 'ytUrl', 'visibility', 'studioVideoId', 'attempts'];
 const value = (key, val) => key === 'dimension' && val != null && typeof val !== 'string' ? JSON.stringify(val) : val ?? null;
 const slots = (keys) => keys.map(() => '?').join(', ');
 

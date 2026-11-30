@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { readFileSync, renameSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -8,6 +9,7 @@ const header = /^(\uFEFF?---[ \t]*(?:\r\n|\n))([\s\S]*?)(^---[ \t]*(?:\r\n|\n|$)
 const field = /^([A-Za-z_]\w*):[ \t]*(.*)$/u;
 const states = ['已发布', '草稿', '未发布', '不适用'];
 const visibilityNames = { UNLISTED: '不公开', PUBLIC: '公开', PRIVATE: '私享' };
+export const LEDGER_CONFLICT = '台账写回冲突';
 
 function frontmatter(text) {
   const match = text.match(header);
@@ -40,7 +42,7 @@ function readFields(text) {
       const raw = scalar(match[2]);
       fm[key] = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1).split(',').map(scalar).filter(Boolean) : raw;
     } else {
-      const item = line.match(/^[ \t]+-[ \t]+(.*)$/);
+      const item = line.match(/^[ \t]*-[ \t]+(.*)$/);
       if (key && item && (fm[key] === '' || Array.isArray(fm[key]))) fm[key] = [...(fm[key] || []), scalar(item[1])];
     }
   }
@@ -116,14 +118,15 @@ export function ledgerYoutubeState(note) {
 }
 
 export async function writeLedgerYoutube(filename, { state, url, visibility }, {
-  readFile = fs.readFile, writeFile = fs.writeFile, rename = fs.rename,
+  writeFile = fs.writeFile, readCurrent = readFileSync,
 } = {}) {
   if (!states.includes(state)) throw new Error('无效的台账 YouTube 状态');
   const values = { youtube: state, youtube_url: url, youtube_visibility: visibilityNames[visibility] ?? visibility };
   if (Object.values(values).some((v) => v !== undefined && (typeof v !== 'string' || /[\r\n]/.test(v)))) {
     throw new Error('无效的台账 YouTube 字段值');
   }
-  const text = await readFile(filename, 'utf8');
+  const original = statSync(filename, { bigint: true });
+  const text = readFileSync(filename, 'utf8');
   const match = frontmatter(text);
   if (!match) throw new Error('台账缺 frontmatter');
   const fm = readFields(match[2]);
@@ -144,11 +147,19 @@ export async function writeLedgerYoutube(filename, { state, url, visibility }, {
   if (output === text) return old;
   const tmp = path.join(path.dirname(filename), `.${path.basename(filename)}.${randomUUID()}.tmp`);
   try {
-    let mode;
-    try { mode = (await fs.stat(filename)).mode & 0o777; } catch (err) { if (err.code !== 'ENOENT') throw err; }
-    await writeFile(tmp, output, { encoding: 'utf8', flag: 'wx', mode });
-    if (await readFile(filename, 'utf8') !== text) throw new Error('台账在写入前已变化');
-    await rename(tmp, filename);
+    await writeFile(tmp, output, { encoding: 'utf8', flag: 'wx', mode: Number(original.mode & 0o777n) });
+    // 最后一次检查和替换之间不让出 JS 执行权，外部进程仍可能竞争。
+    try {
+      const currentText = readCurrent(filename, 'utf8');
+      const current = statSync(filename, { bigint: true });
+      if (currentText !== text || ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].some((key) => current[key] !== original[key])) {
+        throw new Error(LEDGER_CONFLICT);
+      }
+      renameSync(tmp, filename);
+    } catch (err) {
+      if (err.code === 'ENOENT') throw new Error(LEDGER_CONFLICT, { cause: err });
+      throw err;
+    }
   } finally {
     await fs.rm(tmp, { force: true });
   }

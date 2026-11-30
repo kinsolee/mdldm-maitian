@@ -25,6 +25,22 @@ test('配置缺段使用默认值，覆盖项校验且冻结', () => {
   })) assert.throws(() => loadYtSyncConfig({ youtubeSync: { [key]: value } }), new RegExp(key));
 });
 
+test('旧 yt_sync 表原地补 Studio 视频 ID，保留 filled 行', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    ensureYtSyncTables(db);
+    insertRow(db, { bvid: 'BV0000000001', uid: '12', status: 'filled' });
+    db.exec('ALTER TABLE yt_sync DROP COLUMN studioVideoId');
+    ensureYtSyncTables(db);
+    const row = getRow(db, 'BV0000000001');
+    assert.equal(row.status, 'filled');
+    assert.equal(row.studioVideoId, null);
+    ensureYtSyncTables(db);
+  } finally {
+    db.close();
+  }
+});
+
 test('建表和写入幂等，状态与日志在同一事务中', () => {
   const db = new DatabaseSync(':memory:');
   try {

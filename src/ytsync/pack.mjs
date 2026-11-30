@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { biliUrl, isBvid } from './bili-source.mjs';
+import { requirePackSince } from './config.mjs';
 import { ledgerYoutubeState, matchLedger } from './ledger.mjs';
 import { getRow, insertRow, RETRYABLE, transition } from './store.mjs';
 import { srtToTw, ytDesc, ytTags, ytTitle } from './text.mjs';
@@ -20,6 +21,7 @@ const alreadyHandled = (row) => row && (!RETRYABLE.includes(row.status)
   || (row.status === 'pack-failed' && row.attempts >= MAX_ATTEMPTS));
 
 export function findCandidates(opsDb, cfg) {
+  requirePackSince(cfg);
   return opsDb.prepare(`
     SELECT w.postId AS bvid, w.postTime, w.uid
     FROM works AS w LEFT JOIN yt_sync AS yt ON yt.bvid = w.postId
@@ -112,19 +114,25 @@ async function buildPack(dir, { bvid, url, at, postDate, view, note, cfg, source
 }
 
 export async function packOne(bvid, { db, cfg, rootPath, source, ledger = [], now = Date.now, log = () => {} }) {
+  requirePackSince(cfg);
   const url = biliUrl(bvid);
-  const current = getRow(db, bvid);
+  const current = db && getRow(db, bvid);
   if (alreadyHandled(current)) return storedResult(current);
   const at = new Date(now()).toISOString();
   const details = {};
   let tempDir;
   let completedDir;
+  let eligible = false;
   let saved = false;
 
   async function prepare() {
     const view = await source.view(bvid);
     const postTime = timeInTaipei.format(new Date(view.pubdate * 1000));
     const postDate = postTime.slice(0, 10);
+    if (db && (view.uid !== cfg.biliUid || view.published !== true || postDate < cfg.since)) {
+      return { status: 'refused', reason: 'B 站作品必须属于指定账号、已发布且发布日期不早于 youtubeSync.since' };
+    }
+    eligible = true;
     Object.assign(details, { title: view.title, postTime, durationSec: view.durationSec, dimension: view.dimension });
     if (view.durationSec < cfg.minSeconds) return { status: 'short', reason: `时长 ${view.durationSec} 秒，低于 ${cfg.minSeconds} 秒` };
 
@@ -150,6 +158,12 @@ export async function packOne(bvid, { db, cfg, rootPath, source, ledger = [], no
     const { status, reason = null, ...patch } = await prepare().catch((err) => ({
       status: 'pack-failed', reason: errorMessage(err), attempts: (current?.attempts ?? 0) + 1,
     }));
+    if (!db || !eligible) {
+      saved = status === 'packed';
+      const result = storedResult({ status, reason, ...patch });
+      log({ bvid, ...result });
+      return result;
+    }
     const values = { ...details, ...patch, reason, updatedAt: at };
     saved = current
       ? transition(db, bvid, [current.status], status, values, reason ?? '')

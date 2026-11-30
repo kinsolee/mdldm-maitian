@@ -1,15 +1,16 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { ledgerYoutubeState, matchLedger, scanLedger, writeLedgerYoutube } from './ledger.mjs';
+import { LEDGER_CONFLICT, ledgerYoutubeState, matchLedger, scanLedger, writeLedgerYoutube } from './ledger.mjs';
 import { scanAndPack } from './pack.mjs';
 import { getRow, listRows, transition } from './store.mjs';
-import { expr } from './studio-dom.mjs';
+import { expr, isStudioVideoId } from './studio-dom.mjs';
+import { searchStudio } from './studio-list.mjs';
 import { readBack, setNotMadeForKids, setVideoLanguage, setVisibility, submit, uploadCaptions } from './studio-steps.mjs';
 
 const STUDIO = /^https:\/\/studio\.youtube\.com(?:\/|$)/;
-const VISIBILITY = { UNLISTED: '不公开', PUBLIC: '公开', PRIVATE: '私享' };
 const POLL_MS = 30_000;
 const READBACK_MS = 180_000;
+const BATCH_TIMEOUT_MS = 4 * 60 * 60_000;
 const FILLED = new Set(['filled', '待你发布', '已填写']);
 
 const reasonResult = (status, reason) => ({ status, reason });
@@ -85,17 +86,22 @@ async function freshNote(row, deps) {
 }
 
 function publishedRow(rows, visibility) {
-  if (!Array.isArray(rows) || rows.length !== 1 || typeof rows[0] !== 'string') return null;
-  const [state] = rows[0].trim().split(/\s+/u);
-  const choices = visibility ? [visibility] : Object.keys(VISIBILITY);
-  const matched = choices.find((key) => VISIBILITY[key] === state);
-  const url = rows[0].match(/(?:^|\s)(https:\/\/youtu\.be\/[\w-]+)(?=\s|$)/u)?.[1];
-  if (!matched || !url || /草稿|待处理|处理中|定时|已安排|首播/u.test(rows[0])) return null;
-  return { visibility: matched, url };
+  if (rows.length !== 1) return null;
+  const [row] = rows;
+  const allowed = visibility ? [visibility] : ['PUBLIC', 'UNLISTED'];
+  if (row.published !== true || !isStudioVideoId(row.videoId) || !allowed.includes(row.visibility)) return null;
+  return { visibility: row.visibility, url: `https://youtu.be/${row.videoId}`, videoId: row.videoId };
 }
 
-async function markUploaded(deps, row, from, { url, visibility }) {
-  if (!move(deps, row.bvid, from, 'uploaded', { ytUrl: url, visibility, reason: null })) {
+async function exactTitleRows(deps, title, signal) {
+  const found = await (deps.searchStudio ?? searchStudio)(deps.drv, title, signal ? { signal } : undefined);
+  if (found?.status !== 'complete' || !Array.isArray(found.rows)
+    || found.rows.some((row) => typeof row?.title !== 'string' || !row.title)) return null;
+  return found.rows.filter((row) => row.title === title);
+}
+
+async function markUploaded(deps, row, from, { url, visibility, videoId }) {
+  if (!move(deps, row.bvid, from, 'uploaded', { ytUrl: url, visibility, studioVideoId: videoId, reason: null })) {
     return currentResult(deps.db, row.bvid);
   }
   // 先持久化 Studio 回读；台账失败也不能把视频变回可上传状态。
@@ -110,7 +116,7 @@ async function markUploaded(deps, row, from, { url, visibility }) {
       detail = { ledgerPath: note.path, old };
     }
   } catch (err) {
-    reason = `视频已回读，台账写回失败：${err.message}`;
+    reason = err.message === LEDGER_CONFLICT ? LEDGER_CONFLICT : `视频已回读，台账写回失败：${err.message}`;
   }
   if (detail || reason || note?.path !== row.ledgerPath) {
     move(deps, row.bvid, 'uploaded', 'uploaded', { ledgerPath: note?.path ?? row.ledgerPath, reason }, detail ?? reason ?? '');
@@ -146,8 +152,8 @@ async function recordSteps(deps, row, tab, { srtPath, want }) {
 async function pollPublished(deps, want) {
   const signal = AbortSignal.timeout(READBACK_MS);
   for (let i = 0; i < READBACK_MS / POLL_MS && !signal.aborted; i++) {
-    const rows = await beforeDeadline(signal, () => deps.ytRows(want.title)).catch(() => null);
-    const published = publishedRow(rows, want.visibility);
+    const rows = await beforeDeadline(signal, () => exactTitleRows(deps, want.title, signal)).catch(() => null);
+    const published = rows && publishedRow(rows.filter((row) => row.videoId === want.videoId), want.visibility);
     if (published) return published;
     if (i + 1 < READBACK_MS / POLL_MS && !signal.aborted) {
       await beforeDeadline(signal, () => deps.cdp.sleep(POLL_MS));
@@ -160,10 +166,11 @@ async function beforeDeadline(signal, fn) {
   if (signal.aborted) return null;
   let onTimeout;
   try {
-    return await Promise.race([fn(), new Promise((resolve) => {
+    const deadline = new Promise((resolve) => {
       onTimeout = () => resolve(null);
       signal.addEventListener('abort', onTimeout, { once: true });
-    })]);
+    });
+    return await Promise.race([deadline, fn()]);
   } finally {
     if (onTimeout) signal.removeEventListener('abort', onTimeout);
   }
@@ -173,7 +180,7 @@ async function finishUpload(deps, row, tab, want) {
   let result;
   let published;
   try {
-    result = await submit(deps.cdp, tab, want.visibility);
+    result = await submit(deps.cdp, tab, want);
     if (result.clicked === true) published = await pollPublished(deps, want);
   } catch (err) {
     return hold(deps, row.bvid, 'uploading', 'failed-unknown', `提交或回读结果不明，请人工核对 Studio：${err.message}`);
@@ -186,7 +193,7 @@ async function finishUpload(deps, row, tab, want) {
 }
 
 export async function uploadOne(bvid, deps) {
-  const { db, cfg, drv, ytRows } = deps;
+  const { db, cfg } = deps;
   requireUploadEnabled(cfg);
   const row = getRow(db, bvid);
   if (row?.status !== 'packed') return currentResult(db, bvid);
@@ -197,6 +204,8 @@ export async function uploadOne(bvid, deps) {
     return currentResult(db, bvid);
   }
   const bundle = await loadPack(row, deps);
+  if (deps.loadUpload) deps = { ...deps, ...await deps.loadUpload() };
+  const { drv, cdp } = deps;
   await drv.ensure();
   const login = await drv.checkLogin(['youtube']);
   if (login?.youtube?.ok !== true) {
@@ -205,8 +214,8 @@ export async function uploadOne(bvid, deps) {
     return reasonResult('packed', reason);
   }
 
-  const rows = await ytRows(bundle.want.title);
-  if (!Array.isArray(rows) || rows.some((r) => typeof r !== 'string' || !r.trim())) {
+  const rows = await exactTitleRows(deps, bundle.want.title).catch(() => null);
+  if (!rows) {
     const reason = 'Studio 查重结果不可用，保留上传包，请人工核对';
     await warn(deps, bvid, reason);
     return reasonResult('packed', reason);
@@ -220,14 +229,33 @@ export async function uploadOne(bvid, deps) {
 
   if (!move(deps, bvid, 'packed', 'uploading', { reason: null })) return currentResult(db, bvid);
   let tab;
+  let states;
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), deps.batchTimeoutMs ?? BATCH_TIMEOUT_MS);
   try {
-    const states = await drv.runBatch(bundle.project, ['youtube'], () => {},
-      () => void warn(deps, bvid, '上传插件未响应，请检查 Studio'));
+    states = await beforeDeadline(deadline.signal, () => drv.runBatch(bundle.project, ['youtube'], () => {},
+      () => void warn(deps, bvid, '上传插件未响应，请检查 Studio')));
+  } catch (err) {
+    return hold(deps, bvid, 'uploading', 'failed-unknown', `插件上传结果不明，请人工核对 Studio：${err.message}`);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (deadline.signal.aborted) {
+    deps.onBatchTimeout?.();
+    const result = await hold(deps, bvid, 'uploading', 'failed-unknown', '插件上传超过总时限（4 小时），请人工核对 Studio');
+    return { ...result, batchTimedOut: true };
+  }
+  try {
     const items = Array.isArray(states) ? states.filter((s) => s?.id === 'youtube') : [];
     const state = items.length === 1 ? items[0] : null;
     tab = state?.tabId;
     if (!FILLED.has(state?.status) || !Number.isSafeInteger(tab) || tab <= 0) {
       throw new Error(`插件未返回单个已填好页面（${state?.status ?? '未知状态'}）`);
+    }
+    bundle.want.videoId = await cdp.evaluate(tab, expr.videoId());
+    if (!isStudioVideoId(bundle.want.videoId)) throw new Error('没有读到唯一的 Studio 视频 ID');
+    if (!move(deps, bvid, 'uploading', 'uploading', { studioVideoId: bundle.want.videoId }, '绑定 Studio 视频 ID')) {
+      return currentResult(db, bvid);
     }
   } catch (err) {
     return hold(deps, bvid, 'uploading', 'failed-unknown', `插件上传结果不明，请人工核对 Studio：${err.message}`);
@@ -248,11 +276,17 @@ export async function uploadOne(bvid, deps) {
 }
 
 export async function submitFilled(bvid, deps) {
-  const { db, cfg, drv, cdp } = deps;
+  const { db, cfg } = deps;
   requireUploadEnabled(cfg);
   const row = getRow(db, bvid);
   if (row?.status !== 'filled') return currentResult(db, bvid);
+  if (!isStudioVideoId(row.studioVideoId)) {
+    return hold(deps, bvid, 'filled', 'filled', '上传记录没有绑定 Studio 视频 ID，请人工核对');
+  }
   const { want } = await loadPack(row, deps);
+  want.videoId = row.studioVideoId;
+  if (deps.loadUpload) deps = { ...deps, ...await deps.loadUpload() };
+  const { drv, cdp } = deps;
   await drv.ensure();
   const dialogs = [];
   for (const tab of await drv.adoptTabs(STUDIO)) {
@@ -272,9 +306,18 @@ export async function runOnce(deps) {
   if (deps.cfg.upload !== true) return { packed, uploads };
   const ready = listRows(deps.db, { status: 'packed' }).slice(0, deps.cfg.maxPerRun);
   if (!ready.length) return { packed, uploads };
-  const live = deps.loadUpload ? await deps.loadUpload() : {};
   for (const { bvid } of ready) {
-    uploads.push({ bvid, ...await uploadOne(bvid, { ...deps, ...live }) });
+    let result;
+    try {
+      result = await uploadOne(bvid, deps);
+    } catch (err) {
+      const current = currentResult(deps.db, bvid);
+      const reason = `处理上传条目失败：${err.message}`;
+      await warn(deps, bvid, reason);
+      result = { ...current, reason };
+    }
+    uploads.push({ bvid, ...result });
+    if (result.batchTimedOut) break; // 旧批次的插件调用可能尚未退出。
   }
   return { packed, uploads };
 }

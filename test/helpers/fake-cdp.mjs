@@ -12,17 +12,17 @@ function hasLayout(el) {
   return el.isConnected;
 }
 
-export function makeFakeCdp(mode = 'ok') {
-  const { document, HTMLElement, Event } = parseHTML(readFileSync(fixture, 'utf8'));
+export function makeFakeCdp(mode = 'ok', { html = fixture, url = fixture } = {}) {
+  const { document, HTMLElement, HTMLInputElement, Event } = parseHTML(readFileSync(html, 'utf8'));
   Object.defineProperties(HTMLElement.prototype, {
     innerText: { configurable: true, get() { return this.textContent; } },
     getClientRects: { configurable: true, value() { return hasLayout(this) ? [{}] : []; } },
     offsetParent: { configurable: true, get() { return hasLayout(this) ? this.parentElement : null; } },
   });
-  const location = new URL(fixture);
+  const location = new URL(url);
   location.searchParams.set('mode', mode);
   const getComputedStyle = (el) => ({ visibility: el.style.visibility || 'visible' });
-  const context = createContext({ document, location, URLSearchParams, getComputedStyle, Event });
+  const context = createContext({ document, location, URL, URLSearchParams, getComputedStyle, HTMLInputElement, Event });
   context.window = context;
   const run = (expression) => runInContext(expression, context);
   for (const script of document.querySelectorAll('script')) run(script.textContent);

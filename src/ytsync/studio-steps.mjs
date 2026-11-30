@@ -106,24 +106,15 @@ export async function setVisibility(cdp, tab, v) {
 }
 
 export async function readBack(cdp, tab, want) {
-  let got;
   try {
-    got = await cdp.evaluate(tab, expr.readBack());
+    return await cdp.evaluate(tab, expr.readBack(want)) ?? { ok: false, diffs: ['找不到 YouTube 上传对话框'] };
   } catch (error) {
     return { ok: false, diffs: [`读取上传对话框失败：${error.message}`] };
   }
-  if (!got) return { ok: false, diffs: ['找不到 YouTube 上传对话框'] };
-  const diffs = [];
-  if (typeof want.title !== 'string' || !want.title.trim() || got.title !== want.title.trim()) diffs.push('标题不一致');
-  if (typeof want.desc !== 'string' || got.desc === null || got.desc.split('\n').length !== want.desc.split('\n').length) diffs.push('简介行数不一致');
-  if (!got.kids || (want.madeForKids ?? false) !== false) diffs.push('非儿童选项回读不一致');
-  if (got.privacy.length !== 1 || got.privacy[0] !== want.visibility) diffs.push('公开范围不一致');
-  if (got.scheduleOpen) diffs.push('定时已展开');
-  if (!got.captions.includes(want.captionLanguage)) diffs.push('字幕语言不一致');
-  return { ok: diffs.length === 0, diffs };
 }
 
-export async function submit(cdp, tab, v) {
+export async function submit(cdp, tab, want) {
+  const v = want.visibility;
   if (!Object.hasOwn(DONE_LABEL, v)) return { clicked: false, reason: `不支持的公开范围「${v}」` };
-  return await cdp.evaluate(tab, expr.submit(v)) ?? { clicked: false, reason: '找不到 YouTube 上传对话框' };
+  return await cdp.evaluate(tab, expr.submit(want)) ?? { clicked: false, reason: '找不到 YouTube 上传对话框' };
 }

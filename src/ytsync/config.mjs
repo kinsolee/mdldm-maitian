@@ -5,7 +5,6 @@ export const DEFAULTS = Object.freeze({
   visibility: 'UNLISTED',
   madeForKids: false,
   minSeconds: 180,
-  since: '2026-12-01',
   maxPerRun: 1,
   biliUid: '478358005',
   ledgerDirs: Object.freeze(['~/Documents/OPC-vault/10.个人IP/创作/成品', '~/Documents/OPC-vault/10.个人IP/创作/草稿']),
@@ -25,7 +24,7 @@ export function loadYtSyncConfig(config = {}) {
   check('madeForKids', cfg.madeForKids === false);
   for (const key of ['minSeconds', 'maxPerRun']) check(key, Number.isSafeInteger(cfg[key]) && cfg[key] > 0);
   const day = Date.parse(cfg.since);
-  check('since', typeof cfg.since === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(cfg.since)
+  check('since', cfg.since === undefined || typeof cfg.since === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(cfg.since)
     && Number.isFinite(day) && new Date(day).toISOString().slice(0, 10) === cfg.since);
   check('biliUid', typeof cfg.biliUid === 'string' && /^\d+$/.test(cfg.biliUid));
   const nonempty = (s) => typeof s === 'string' && !!s.trim();
@@ -36,4 +35,8 @@ export function loadYtSyncConfig(config = {}) {
   check('packDirPattern', nonempty(pattern) && pattern.includes('{bvid}') && path.basename(pattern) === pattern
     && !/[\\:\u0000-\u001f]/u.test(pattern) && !/[{}]/.test(pattern.replace(/\{(?:bvid|date)\}/g, '')));
   return Object.freeze({ ...cfg, ledgerDirs: Object.freeze([...cfg.ledgerDirs]) });
+}
+
+export function requirePackSince(cfg) {
+  if (!cfg.since) throw new Error('请先配置 youtubeSync.since（YYYY-MM-DD），再打包');
 }

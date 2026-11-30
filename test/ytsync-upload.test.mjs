@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getRow, insertRow } from '../src/ytsync/store.mjs';
 import { runOnce, submitFilled, uploadOne } from '../src/ytsync/upload.mjs';
+import { writeLedgerYoutube } from '../src/ytsync/ledger.mjs';
 import { bv, makeUploadFixture, published } from './helpers/ytsync-fakes.mjs';
 
 const id = bv();
@@ -34,7 +36,7 @@ test('upload=false 时 run 只打包，upload 和 submit 的模块与 CLI 入口
 });
 
 test('Studio 同标题草稿记 exists，单一已发布且带链接则回读，均不调用插件上传', async (t) => {
-  for (const [line, status] of [['草稿 https://youtu.be/fake-video1', 'exists'], [published, 'uploaded']]) {
+  for (const [line, status] of [[{ ...published, visibility: null, published: false }, 'exists'], [published, 'uploaded']]) {
     const f = await makeUploadFixture(t, { rows: [[line]] });
     await f.pack(id);
     const result = await uploadOne(id, f.deps);
@@ -118,7 +120,7 @@ test('人工提交拦截多个对话框和不一致的回读', async (t) => {
 });
 
 test('提交一次后核对唯一不公开行及 URL，台账写回并记录旧值', async (t) => {
-  const f = await makeUploadFixture(t, { rows: [[], ['草稿 https://youtu.be/fake-video1'], [published]] });
+  const f = await makeUploadFixture(t, { rows: [[], [{ ...published, published: false }], [published]] });
   const note = await f.note(id, '未发布');
   const { packDir } = await f.pack(id);
   const result = await uploadOne(id, f.deps);
@@ -151,7 +153,7 @@ test('找不到台账或台账写回失败后，视频仍是已回读的 uploade
 
 test('提交后始终读不到有效且唯一的行，记 failed-unknown 且不点第二次', async (t) => {
   const f = await makeUploadFixture(t, {
-    rows: [[], [], ['公开 https://youtu.be/fake-video1'], [published, published], ['不公开 待处理 https://youtu.be/fake-video1'], null, []],
+    rows: [[], [], [{ ...published, visibility: 'PUBLIC' }], [published, published], [{ ...published, published: false }], null, []],
   });
   f.works(id);
   await f.pack(id);
@@ -185,4 +187,164 @@ test('查重不可读或未确认登录时保留 packed，尚未调用上传插�
   assert.match((await uploadOne(id, f.deps)).reason, /Studio 查重结果不可用/);
   assert.equal(getRow(f.db, id).status, 'packed');
   assert.deepEqual(f.batches(), []);
+});
+
+test('Studio 唯一同标题私享只记 exists，台账保留原状', async (t) => {
+  const f = await makeUploadFixture(t, { rows: [[{ ...published, visibility: 'PRIVATE' }]] });
+  const note = await f.note(id, '未发布');
+  await f.pack(id);
+  const original = await fs.readFile(note, 'utf8');
+  assert.equal((await uploadOne(id, f.deps)).status, 'exists');
+  assert.equal(getRow(f.db, id).ytUrl, null);
+  assert.equal(await fs.readFile(note, 'utf8'), original);
+  assert.deepEqual(f.batches(), []);
+});
+
+test('提交后同标题不同 ID 无法回读为 uploaded', async (t) => {
+  const f = await makeUploadFixture(t, { rows: [[], [{ ...published, videoId: 'fake-video2' }]] });
+  await f.pack(id);
+  assert.equal((await uploadOne(id, f.deps)).status, 'failed-unknown');
+  const row = getRow(f.db, id);
+  assert.equal(row.studioVideoId, 'fake-video1');
+  assert.equal(row.ytUrl, null);
+  assert.equal((await f.probe()).doneClicks, 1);
+});
+
+test('提交回读命中绑定 ID 时不会选中其他同标题行', async (t) => {
+  const f = await makeUploadFixture(t, { rows: [[], [{ ...published, videoId: 'fake-video2' }, published]] });
+  await f.pack(id);
+  assert.equal((await uploadOne(id, f.deps)).url, 'https://youtu.be/fake-video1');
+});
+
+test('人工提交拒绝标题相同但 ID 不同的对话框', async (t) => {
+  const f = await makeUploadFixture(t);
+  await f.pack(id);
+  await uploadOne(id, { ...f.deps, stopBeforeSubmit: true });
+  await f.deps.cdp.evaluate(7, 'document.querySelector("#video-url").href = "https://youtu.be/fake-video2"');
+  assert.match((await submitFilled(id, f.deps)).reason, /Studio 视频 ID 不一致/);
+  assert.equal((await f.probe()).doneClicks, 0);
+});
+
+test('旧 filled 记录没有 Studio ID 时禁止人工续提并通知', async (t) => {
+  const f = await makeUploadFixture(t);
+  insertRow(f.db, { bvid: id, uid: f.deps.cfg.biliUid, status: 'filled' });
+  const result = await submitFilled(id, { ...f.deps, loadUpload: () => assert.fail('不应加载驱动') });
+  assert.equal(result.status, 'filled');
+  assert.match(f.calls.notifications[0], /没有绑定 Studio 视频 ID/);
+  assert.equal((await f.probe()).doneClicks, 0);
+});
+
+for (const [change, mutation, reason] of [
+  ['标题变化', 'document.querySelector("#textbox").textContent = "另一个标题"', /标题不一致/],
+  ['字幕消失', 'document.querySelector("[data-caption-language]").remove()', /字幕语言不一致/],
+  ['同样行数的简介正文变化', 'document.querySelectorAll("#textbox")[1].textContent = document.querySelectorAll("#textbox")[1].textContent.replace("第一行", "别的文字")', /简介全文不一致/],
+]) {
+  test(`人工回读通过后${change}，最终点击零次`, async (t) => {
+    const f = await makeUploadFixture(t);
+    await f.pack(id);
+    await uploadOne(id, { ...f.deps, stopBeforeSubmit: true });
+    const evaluate = f.deps.cdp.evaluate;
+    let verified;
+    const cdp = { ...f.deps.cdp, async evaluate(tab, source) {
+      const result = await evaluate(tab, source);
+      if (source.includes('return { ok: diffs.length')) {
+        verified = result.ok;
+        await evaluate(tab, mutation);
+      }
+      return result;
+    } };
+    assert.match((await submitFilled(id, { ...f.deps, cdp })).reason, reason);
+    assert.equal(verified, true);
+    assert.equal(getRow(f.db, id).status, 'filled');
+    assert.equal((await f.probe()).doneClicks, 0);
+  });
+}
+
+for (const [name, indent] of [['顶格', ''], ['缩进', '  ']]) {
+  test(`台账 platforms ${name}列表可识别，已发布在下载或加载驱动前停止`, async (t) => {
+    const f = await makeUploadFixture(t, { config: { maxPerRun: 2 } });
+    const item = (bvid, state) => f.note(bvid, state, `platforms:\n${indent}- 抖音\n${indent}- B站`);
+    await item(id, '已发布');
+    assert.equal((await f.pack(id)).status, 'ledger-published');
+    assert.deepEqual(f.calls.downloads, []);
+    const packed = bv(4);
+    assert.equal((await f.pack(packed)).status, 'packed');
+    await item(packed, '已发布');
+    const result = await runOnce({ ...f.deps, loadUpload: () => assert.fail('台账已发布，不加载驱动') });
+    assert.equal(result.uploads[0].status, 'ledger-published');
+    assert.deepEqual(f.calls.driver, []);
+    assert.deepEqual(f.calls.downloads, [packed]);
+  });
+}
+
+test('台账最后读取时外部保存，保留正文并记录台账写回冲突', async (t) => {
+  const f = await makeUploadFixture(t, { rows: [[], [published]] });
+  const note = await f.note(id, '未发布');
+  const externalText = (await fs.readFile(note, 'utf8')).replace('正文原封保留。', '编辑者的新正文。');
+  await f.pack(id);
+  const result = await uploadOne(id, { ...f.deps, writeLedger: (file, values) => writeLedgerYoutube(file, values, {
+    readCurrent(filename, encoding) {
+      const original = readFileSync(filename, encoding);
+      writeFileSync(filename, externalText, encoding);
+      return original;
+    },
+  }) });
+  assert.equal(result.status, 'uploaded');
+  assert.equal(result.reason, '台账写回冲突');
+  assert.equal(getRow(f.db, id).reason, '台账写回冲突');
+  assert.match(f.calls.notifications[0], /台账写回冲突/);
+  assert.equal(await fs.readFile(note, 'utf8'), externalText);
+  assert.deepEqual(await fs.readdir(path.dirname(note)), [path.basename(note)]);
+});
+
+test('runBatch 总时限超时标记 failed-unknown 并通知，不启动下一条', async (t) => {
+  const f = await makeUploadFixture(t, { config: { maxPerRun: 2 } });
+  await f.pack(id);
+  await f.pack(bv(2));
+  let batches = 0;
+  let timedOut = 0;
+  const drv = { ...f.deps.drv, runBatch: async () => { batches++; await new Promise(() => {}); } };
+  const result = await runOnce({ ...f.deps, drv, batchTimeoutMs: 10, onBatchTimeout: () => { timedOut++; } });
+  assert.deepEqual(result.uploads.map((row) => [row.bvid, row.status]), [[id, 'failed-unknown']]);
+  assert.equal(timedOut, 1);
+  assert.equal(batches, 1);
+  assert.equal(getRow(f.db, bv(2)).status, 'packed');
+  assert.match(f.calls.notifications[0], /总时限（4 小时）/);
+  assert.equal((await f.probe()).doneClicks, 0);
+});
+
+for (const stage of ['loadPack', 'ensure', 'checkLogin']) {
+  test(`runOnce 单条 ${stage} 抛错仍保留 packed、通知并继续下一条`, async (t) => {
+    const f = await makeUploadFixture(t, { config: { maxPerRun: 2 }, rows: [[published]] });
+    const first = await f.pack(id);
+    await f.pack(bv(2));
+    const drv = { ...f.deps.drv };
+    if (stage === 'loadPack') await fs.rm(path.join(first.packDir, 'publish.json'));
+    else {
+      let calls = 0;
+      drv[stage] = async (...args) => {
+        if (++calls === 1) throw new Error(`故障：${stage}`);
+        return f.deps.drv[stage](...args);
+      };
+    }
+    const result = await runOnce({ ...f.deps, drv });
+    assert.deepEqual(result.uploads.map(({ bvid, status }) => [bvid, status]), [[id, 'packed'], [bv(2), 'uploaded']]);
+    assert.equal(getRow(f.db, id).status, 'packed');
+    assert.match(f.calls.notifications[0], /处理上传条目失败/);
+    assert.match(f.calls.notifications[0], stage === 'loadPack' ? /publish\.json/ : new RegExp(stage));
+  });
+}
+
+test('点击后 CDP 断线记 failed-unknown，下轮不补点', async (t) => {
+  const f = await makeUploadFixture(t);
+  await f.pack(id);
+  const evaluate = f.deps.cdp.evaluate;
+  const cdp = { ...f.deps.cdp, async evaluate(tab, source) {
+    const result = await evaluate(tab, source);
+    if (source.includes('b.click()') && result?.clicked) throw new Error('点击后断线');
+    return result;
+  } };
+  assert.equal((await uploadOne(id, { ...f.deps, cdp })).status, 'failed-unknown');
+  assert.deepEqual((await runOnce(f.deps)).uploads, []);
+  assert.equal((await f.probe()).doneClicks, 1);
 });

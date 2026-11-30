@@ -1,11 +1,13 @@
 import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expr } from './studio-dom.mjs';
 
-export function makeLiveCdp(drv, pluginDir) {
+export async function makeLiveCdp(drv, config, pluginModule = new URL('../plugin.mjs', import.meta.url)) {
   if (drv.mode !== 'direct') throw new Error('ytsync 上传与提交需要 driver: direct');
-  if (!pluginDir) throw new Error('请设置 config.json 的 pluginDir');
+  const dir = existsSync(pluginModule) ? (await import(pluginModule.href)).pluginDir() : config.pluginDir;
+  if (!dir) throw new Error('请设置 config.json 的 pluginDir');
   return {
     evaluate: drv.evaluate,
     click: drv.click,
@@ -13,7 +15,7 @@ export function makeLiveCdp(drv, pluginDir) {
     screenshot: drv.screenshot,
     async setFiles(tab, expression, files) {
       // driver.ensure() 已经初始化插件需要的 chrome shim。
-      const { setFiles } = await import(pathToFileURL(path.resolve(pluginDir, 'lib/cdp.js')).href);
+      const { setFiles } = await import(pathToFileURL(path.resolve(dir, 'lib/cdp.js')).href);
       await setFiles(tab, expression, files);
     },
   };

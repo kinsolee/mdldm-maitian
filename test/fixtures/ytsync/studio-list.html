@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh">
+<body>
+<ytcp-filter-chip-bar>
+  <button id="filter-button">筛选</button>
+  <tp-yt-paper-item hidden>标题</tp-yt-paper-item>
+  <input>
+  <button id="apply-button" hidden>应用</button>
+</ytcp-filter-chip-bar>
+<ytcp-video-section>
+  <p id="empty-state" hidden>没有找到视频</p>
+  <div id="videos"></div>
+  <span id="page-info"></span>
+  <button id="navigate-before" disabled>上一页</button>
+  <button id="navigate-after" disabled>下一页</button>
+</ytcp-video-section>
+<script>
+const byId = (id) => document.getElementById(id);
+const filter = document.querySelector('ytcp-filter-chip-bar');
+const option = filter.querySelector('tp-yt-paper-item');
+const input = filter.querySelector('input');
+let pages, page, nextClicks;
+
+function display(data) {
+  byId('videos').replaceChildren();
+  byId('empty-state').toggleAttribute('hidden', data?.empty !== true);
+  byId('page-info').textContent = data?.range ?? '';
+  byId('navigate-before').toggleAttribute('disabled', !data?.prev);
+  byId('navigate-after').toggleAttribute('disabled', !data?.next);
+  for (const row of data?.rows ?? []) {
+    const element = document.createElement('ytcp-video-row');
+    const title = document.createElement('a');
+    title.id = 'video-title';
+    if (row.id) title.href = `/video/${row.id}/edit`;
+    title.textContent = row.title;
+    const visibility = document.createElement('div');
+    visibility.className = 'tablecell-visibility';
+    visibility.textContent = row.visibility ?? '不公开';
+    const desc = document.createElement('div');
+    desc.id = 'description';
+    desc.textContent = row.desc ?? '';
+    if (row.descLink) {
+      const link = document.createElement('a');
+      link.href = row.descLink;
+      link.textContent = row.descLink;
+      desc.append(link);
+    }
+    element.append(title, visibility, desc);
+    byId('videos').append(element);
+  }
+}
+
+window.setupList = (data) => {
+  pages = data; page = 0; nextClicks = 0;
+  display({ range: '1–1 / 1', rows: [{ id: 'fake-video3', title: '筛选前的记录' }] });
+};
+window.nextPageClicks = () => nextClicks;
+byId('filter-button').addEventListener('click', () => { option.hidden = false; });
+option.addEventListener('click', () => {
+  option.hidden = true;
+  input.hidden = false;
+  byId('apply-button').hidden = false;
+});
+byId('apply-button').addEventListener('click', () => {
+  const chip = document.createElement('ytcp-chip');
+  chip.textContent = '标题：' + input.value;
+  filter.append(chip);
+  display(pages[page]);
+});
+byId('navigate-after').addEventListener('click', () => { nextClicks++; display(pages[++page]); });
+</script>
+</body>
+</html>

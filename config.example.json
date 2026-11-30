@@ -47,7 +47,6 @@
     "visibility": "UNLISTED",
     "madeForKids": false,
     "minSeconds": 180,
-    "since": "2026-12-01",
     "maxPerRun": 1,
     "biliUid": "478358005",
     "ledgerDirs": [

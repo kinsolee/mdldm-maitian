@@ -23,6 +23,7 @@ export const SEL = {
   CAPTION_ROWS: '#subtitles [data-caption-language], ytcp-video-subtitles [data-caption-language]',
   FILE_INPUT_SRT: 'input[type=file][accept*=srt]',
   FILE_INPUT_VIDEO: 'input[type=file][name=Filedata]',
+  VIDEO_LINK: 'a#video-url[href], #video-url a[href], a#video-link[href], #video-link a[href]',
 };
 
 export const TEXT = {
@@ -63,6 +64,47 @@ const boxes = `const boxes = ${all(SEL.TEXTBOX)};`;
 const title = `boxes.length === 2 ? boxes[0].innerText.trim() : null`;
 const desc = `boxes.length === 2 ? boxes[1].innerText : null`;
 const captions = `${all(SEL.CAPTION_ROWS)}.map(el => (el.getAttribute('data-caption-language') || el.innerText).trim())`;
+export function isStudioVideoId(id) {
+  return typeof id === 'string' && /^[\w-]{11}$/u.test(id);
+}
+
+// 序列化到页面中执行，链接只能来自当前对话框自己的视频链接字段。
+export function videoIdFromLink(href) {
+  try {
+    const url = new URL(href, 'https://studio.youtube.com');
+    if (url.origin === 'https://youtu.be') return url.pathname.match(/^\/([\w-]{11})\/?$/u)?.[1];
+    if (url.origin === 'https://www.youtube.com' && url.pathname === '/watch') {
+      const id = url.searchParams.get('v');
+      return /^[\w-]{11}$/u.test(id ?? '') ? id : null;
+    }
+    if (url.origin === 'https://studio.youtube.com') return url.pathname.match(/^\/video\/([\w-]{11})(?:\/|$)/u)?.[1];
+  } catch { /* 链接未就绪或格式异常 */ }
+  return null;
+}
+
+const identity = `const videoIdFromLink = ${videoIdFromLink.toString()};
+  const links = ${all(SEL.VIDEO_LINK)}.map(el => videoIdFromLink(el.getAttribute('href')));
+  const ids = new Set(links.filter(Boolean));
+  const videoId = ids.size === 1 && links.every(Boolean) ? [...ids][0] : null;`;
+const collectFields = `${identity} ${boxes}
+  const got = { videoId, title: ${title}, desc: ${desc}, kids: ${kidsChecked},
+    privacy: ${privacyReady} ? ${selectedPrivacy} : [], scheduleOpen: ${scheduleOpen}, captions: ${captions} };`;
+
+function readBackDiffs(got, want) {
+  const normal = (s) => typeof s === 'string' ? s.replace(/\r\n?/gu, '\n').trim() : null;
+  const diffs = [];
+  if (!want.videoId || got.videoId !== want.videoId) diffs.push('Studio 视频 ID 不一致');
+  if (!normal(want.title) || got.title !== normal(want.title)) diffs.push('标题不一致');
+  if (typeof want.desc !== 'string' || normal(got.desc) !== normal(want.desc)) diffs.push('简介全文不一致');
+  if (!got.kids || want.madeForKids !== false) diffs.push('非儿童选项回读不一致');
+  if (got.privacy.length !== 1 || got.privacy[0] !== want.visibility) diffs.push('公开范围不一致');
+  if (got.scheduleOpen) diffs.push('定时已展开');
+  if (!got.captions.includes(want.captionLanguage)) diffs.push('字幕语言不一致');
+  return diffs;
+}
+
+const compare = (want) => `${collectFields}
+  const diffs = (${readBackDiffs.toString()})(got, ${literal(want)});`;
 const buttonState = `{ const b = ${shown(SEL.DONE)};
   return { label: ${text('b')}, enabled: clickable(b) };
 }`;
@@ -75,6 +117,7 @@ export const expr = {
       .map(([name, sel]) => [name, document.querySelectorAll(sel).length])) }))()`;
   },
   dialog: () => inDialog('return true;'),
+  videoId: () => inDialog(`${identity} return videoId;`),
   target: (selector) => inDialog(`return ${enabled(selector)};`),
   more: () => inDialog(`const b = ${enabled(SEL.MORE)};
     return ${TEXT.showMore}.test(${text('b')} ?? '') ? b : null;`),
@@ -93,20 +136,16 @@ export const expr = {
   dialogTitle: () => inDialog(`${boxes} return ${title};`),
   dialogDesc: () => inDialog(`${boxes} return ${desc};`),
   doneState: () => inDialog(buttonState),
-  readBack: () => inDialog(`${boxes}
-    return { title: ${title}, desc: ${desc}, kids: ${kidsChecked}, privacy: ${privacyReady} ? ${selectedPrivacy} : [],
-      scheduleOpen: ${scheduleOpen}, captions: ${captions} };`),
-  submit: (v) => inDialog(`
+  readBack: (want) => inDialog(`${compare(want)} return { ok: diffs.length === 0, diffs };`),
+  submit: (want) => inDialog(`
     const submitted = Symbol.for('maitian.ytsync.submitted');
     if (d[submitted]) return { clicked: false, reason: '这个上传对话框已经点过提交' };
-    const selected = ${selectedPrivacy};
-    if (!(${privacyReady}) || selected.length !== 1 || selected[0] !== ${literal(v)} || ${scheduleOpen}) {
-      return { clicked: false, reason: '公开范围不一致或已展开定时' };
-    }
+    ${compare(want)}
+    if (diffs.length) return { clicked: false, reason: diffs.join('；') };
     const b = ${shown(SEL.DONE)};
     const label = ${text('b')};
     if (!clickable(b)) return { clicked: false, reason: '提交按钮不可点' };
-    if (!${literal(DONE_LABEL[v])}.includes(label)) return { clicked: false, reason: '提交按钮文字不符：' + label };
+    if (!${literal(DONE_LABEL[want.visibility])}.includes(label)) return { clicked: false, reason: '提交按钮文字不符：' + label };
     d[submitted] = true;
     b.click();
     return { clicked: true };
