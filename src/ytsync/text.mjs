@@ -17,17 +17,15 @@ export function ytTags({ biliTags = [], title = '' }, { max = 500 } = {}) {
   const tags = [];
   const seen = new Set();
   let length = 0;
-  const words = String(title).split(/[｜|、，,\s]+/u);
-  for (const raw of [...biliTags, ...words]) {
-    for (const part of clean(raw).split(/[,，]/u)) {
-      const tag = part.trim();
-      const key = tag.toLowerCase();
-      const extra = tag.length + (tags.length ? 1 : 0);
-      if (!tag || seen.has(key) || length + extra > max) continue;
-      seen.add(key);
-      tags.push(tag);
-      length += extra;
-    }
+  const segments = String(title).split(/[｜|、，,：:]+/u);
+  for (const raw of [...biliTags, ...segments]) {
+    const tag = clean(raw);
+    const key = tag.toLowerCase();
+    const extra = tag.length + (tags.length ? 1 : 0);
+    if ([...tag].length < 2 || !/\p{L}/u.test(tag) || seen.has(key) || length + extra > max) continue;
+    seen.add(key);
+    tags.push(tag);
+    length += extra;
   }
   return tags;
 }

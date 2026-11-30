@@ -9,6 +9,9 @@ const api = 'https://api.bilibili.com';
 const biliOrigin = 'https://www.bilibili.com';
 const ytdlp = ['--ignore-config', '--no-cookies', '--no-cookies-from-browser', '--no-playlist'];
 const execOptions = { timeout: 600_000, maxBuffer: 2 * 1024 * 1024 };
+const tagNames = (items) => Array.isArray(items)
+  ? items.map((tag) => typeof tag === 'string' ? tag : tag?.tag_name).filter((name) => typeof name === 'string' && name.trim())
+  : [];
 export const isBvid = (s) => typeof s === 'string' && /^BV[0-9A-Za-z]{10}$/.test(s);
 export const biliUrl = (bvid) => {
   if (!isBvid(bvid)) throw new Error('无效的 B 站 BV 号');
@@ -79,14 +82,13 @@ export function makeBiliSource({ fetchImpl = fetch, execFileImpl = exec, tmpDir 
 
   return {
     async view(bvid) {
-      const { duration, cid, pic, dimension, title, desc, pubdate } = await request('/x/web-interface/view', bvid);
+      const { duration, cid, pic, dimension, title, desc, pubdate, tag, tags } = await request('/x/web-interface/view', bvid);
       if (!Number.isSafeInteger(duration) || duration <= 0 || !Number.isFinite(pubdate) || !title) throw new Error('B 站作品详情缺时长、标题或日期');
       const cover = typeof pic === 'string' ? pic.replace(/^http:\/\//i, 'https://').replace(/^\/\//, 'https://') : pic;
-      return { durationSec: duration, cid, pic: cover, dimension, title, desc, pubdate };
+      return { durationSec: duration, cid, pic: cover, dimension, title, desc, pubdate, tags: [...tagNames(tags), ...tagNames(tag)] };
     },
     async tags(bvid) {
-      const items = await request('/x/tag/archive/tags', bvid);
-      return items.map((tag) => tag.tag_name).filter((tag) => typeof tag === 'string' && tag.trim());
+      return tagNames(await request('/x/tag/archive/tags', bvid));
     },
     async downloadVideo(bvid, outFile) {
       await scratch(async (dir) => {

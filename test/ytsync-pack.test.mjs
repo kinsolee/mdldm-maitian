@@ -16,6 +16,7 @@ const bv = (n) => 'BV' + String(n).padStart(10, '0');
 const caption = '1\n00:00:01,000 --> 00:00:03,000\n软件剪视频\n';
 const view = {
   title: '怎样用软件剪视频｜软件、教程', desc: '软件<教程>', durationSec: 180, cid: 123,
+  tags: ['软件', '影片剪辑'],
   pubdate: Date.parse('2026-12-02T01:30:00+08:00') / 1000, pic: 'https://i0.hdslb.com/example.jpg',
   dimension: { width: 1080, height: 1920, rotate: 0 },
 };
@@ -95,7 +96,7 @@ test('180 秒竖屏可打包，优先公共原片和字幕，第二次 scan 跳�
   const bundle = JSON.parse(await fs.readFile(path.join(packDir, 'publish.json'), 'utf8'));
   assert.ok(!Object.hasOwn(bundle, 'schedule'));
   assert.deepEqual(bundle.ytsync, { bvid: bv(1), srt: '字幕.zh-TW.srt', visibility: 'UNLISTED', madeForKids: false });
-  assert.deepEqual(bundle.platforms.youtube.tags, ['軟體', 'AI', '怎樣用軟體剪影片', '教程']);
+  assert.deepEqual(bundle.platforms.youtube.tags, ['軟體', '影片剪輯', 'AI', '怎樣用軟體剪影片', '教程']);
   const files = new Set(['成片.mp4', '字幕.zh-TW.srt', '封面/cover-16x9.jpg', 'publish.json']);
   const plugin = path.join(os.homedir(), 'code/github/CzzzzzzJ/mdldm-maitian-publisher/lib/bundle.js');
   if (await fs.stat(plugin).catch((err) => { if (err.code === 'ENOENT') return null; throw err; })) {
@@ -170,7 +171,9 @@ test('公开 B 站接口不带凭据，yt-dlp 忽略本机配置和账号 cookie
     },
     execFileImpl: async (program, args) => { calls.push([program, ...args]); },
   });
-  assert.equal((await source.view(bv(1))).pic, 'https://i0.hdslb.com/example.jpg');
+  const detail = await source.view(bv(1));
+  assert.equal(detail.pic, 'https://i0.hdslb.com/example.jpg');
+  assert.deepEqual(detail.tags, ['软件剪辑']);
   assert.deepEqual(await source.tags(bv(1)), ['软件']);
   assert.equal(await source.tryAiSubtitle(bv(1), path.join(tmpDir, 'sub.srt')), null);
   assert.deepEqual(calls.slice(0, 2), [

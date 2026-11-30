@@ -16,10 +16,17 @@ test('按台湾用词转换并按字符限制标题和简介', () => {
 
 test('关键词标签优先、转繁去重，包含逗号的总长度受限', () => {
   assert.deepEqual(ytTags({ biliTags: ['软件', 'AI', '資訊'], title: '视频｜信息|软体、OpenBot，ai 工具' }),
-    ['軟體', 'AI', '資訊', '影片', 'OpenBot', '工具']);
+    ['軟體', 'AI', '資訊', '影片', 'OpenBot', 'ai 工具']);
   assert.deepEqual(ytTags({ biliTags: ['💡'.repeat(251), 'AI', '软件', '视频'] }, { max: 5 }), ['AI', '軟體']);
   const tags = ytTags({ biliTags: Array.from({ length: 300 }, (_, i) => `tag-${i}`) });
   assert.ok(tags.join(',').length <= 500);
+});
+
+test('保留标题整段中的空格和数字，过滤孤立数字、符号和单字', () => {
+  assert.deepEqual(ytTags({
+    biliTags: ['复盘', 'Claude Ultra', '20', '１２３', '3.5', '++', '💡🔥', '片'],
+    title: '升级 Claude Ultra 20 分钟被封，3 小时申诉解封｜完整复盘 + 5 条防封经验:软件：资讯|AI 工具、+ ,5',
+  }), ['復盤', 'Claude Ultra', '升級 Claude Ultra 20 分鐘被封', '3 小時申訴解封', '完整復盤 + 5 條防封經驗', '軟體', '資訊', 'AI 工具']);
 });
 
 test('SRT 保留 BOM、空白、序号、时间轴及各行换行，仅转换字幕行', () => {

@@ -86,7 +86,7 @@ async function buildPack(dir, { bvid, url, at, postDate, view, note, cfg, source
 
   const title = ytTitle(view.title);
   if (!title) throw new Error('清理后的 YouTube 标题为空');
-  const tags = ytTags({ biliTags: await source.tags(bvid), title: view.title });
+  const tags = ytTags({ biliTags: [...(view.tags ?? []), ...await source.tags(bvid)], title: view.title });
   const publish = {
     version: 1, id: `yt-${bvid}`, name: title, video: VIDEO, durationSec: media.durationSec,
     covers: { '16x9': COVER },

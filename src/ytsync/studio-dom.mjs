@@ -22,6 +22,7 @@ export const SEL = {
   CAPTION_ACTIONS: '#subtitles button, ytcp-video-subtitles button, ytcp-subtitles-dialog button',
   CAPTION_ROWS: '#subtitles [data-caption-language], ytcp-video-subtitles [data-caption-language]',
   FILE_INPUT_SRT: 'input[type=file][accept*=srt]',
+  FILE_INPUT_VIDEO: 'input[type=file][name=Filedata]',
 };
 
 export const TEXT = {
@@ -67,6 +68,12 @@ const buttonState = `{ const b = ${shown(SEL.DONE)};
 }`;
 
 export const expr = {
+  probe: () => {
+    const selectors = Object.fromEntries(Object.entries(SEL).filter(([, selector]) => typeof selector === 'string'));
+    for (const visibility of VISIBILITIES) selectors[`PRIVACY_${visibility}`] = SEL.PRIVACY(visibility);
+    return `(() => ({ url: location.href, selectors: Object.fromEntries(Object.entries(${literal(selectors)})
+      .map(([name, sel]) => [name, document.querySelectorAll(sel).length])) }))()`;
+  },
   dialog: () => inDialog('return true;'),
   target: (selector) => inDialog(`return ${enabled(selector)};`),
   more: () => inDialog(`const b = ${enabled(SEL.MORE)};
