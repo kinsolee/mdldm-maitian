@@ -145,7 +145,8 @@ function assertLocationSuccess(payload) {
     const node = pending.pop();
     if (!node || typeof node !== 'object' || Array.isArray(node) || seen.has(node)) continue;
     seen.add(node);
-    if ((node.error != null && node.error !== false) || node.success === false || node.isError || node.ok === false) {
+    if ((node.error != null && node.error !== false) || (Array.isArray(node.errors) && node.errors.length > 0)
+        || node.success === false || node.isError || node.ok === false) {
       throw new Error('小 V猫定位返回错误');
     }
     for (const value of Object.values(node)) if (value && typeof value === 'object') pending.push(value);

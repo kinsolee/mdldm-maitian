@@ -34,7 +34,7 @@ function fakeUpstream(options = {}) {
     async callTool({ name, arguments: args }) {
       calls.push({ name, args });
       if (name === COMMENTS) return options.commentResult ?? { structuredContent: options.commentPayload ?? { comments: options.comments?.(args) ?? [MATCH] } };
-      if (name === MESSAGES) return { structuredContent: options.messagePayload ?? { messages: [{ text: '在吗' }] } };
+      if (name === MESSAGES) return options.messageResult ?? { structuredContent: options.messagePayload ?? { messages: [{ text: '在吗' }] } };
       return options.write ? options.write() : { content: [{ type: 'text', text: '任意内容' }] };
     },
     async listTools() { lists.push(true); return options.list ? options.list() : { tools: schemas }; },
@@ -564,4 +564,33 @@ test('R2-5 定位检查外壳及列表容器，忽略数据行中的同名字段
   const s = setup(t, { commentPayload: { data: { comments: [{ ...MATCH, error: '评论中的字段', success: false, isError: true }] } } });
   assert.equal((await s.run()).channel, 'vcat');
   assert.equal(s.fake.writes().length, 1);
+});
+
+test('R3-1 私信外层或列表容器 errors 非空，即使有缓存消息也回落且写工具零次', async (t) => {
+  const messages = [{ text: '缓存消息' }];
+  const errors = [{ message: 'session not found' }];
+  const failed = { messages, errors };
+  const text = (value) => [{ type: 'text', text: JSON.stringify(value) }];
+  for (const [name, messageResult] of [
+    ['MCP 响应外层', { errors, structuredContent: { messages } }],
+    ['structuredContent 外层', { structuredContent: failed }],
+    ['structuredContent 列表容器', { structuredContent: { data: failed } }],
+    ['仅 JSON 文本', { content: text(failed) }],
+    ['结构与文本一致但都报告失败', { structuredContent: failed, content: text(failed) }],
+  ]) {
+    await t.test(name, async (t) => {
+      const s = setup(t, { messageResult });
+      const out = await s.run(dmRequest);
+      assert.deepEqual([out.channel, s.fake.writes().length], ['maitian', 0]);
+      assert.deepEqual(s.stages(), [undefined]);
+    });
+  }
+});
+
+test('R3-1 业务行同名字段与容器空 errors 不触发回落', async (t) => {
+  const message = { text: '在吗', error: '', errors: ['业务字段'], ok: false };
+  const payload = { data: { messages: [message], errors: [] } };
+  const s = setup(t, { messageResult: { structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] } });
+  const out = await s.run(dmRequest);
+  assert.deepEqual([out.status, out.channel, s.fake.writes().length], ['sent', 'vcat', 1]);
 });
