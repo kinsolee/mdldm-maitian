@@ -4,6 +4,7 @@
 // 规则：动手前核对账号（不符 blocked 'uid-mismatch'）；发前在页面上重读；发送只触发一次、绝不重试；点了发送之后出任何错都要返回 sendAttempted:true。
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { runBiliWrite, VCAT_BUDGET_MS } from './bili-vcat.mjs';
 
 export const WRITER_FILES = { Bili: 'bili.mjs', Douyin: 'douyin.mjs', Channels: 'channels.mjs', XiaoHongShu: 'xhs.mjs' };
 // 处置组（delete、block、deleteConversation）每个平台单独一个文件；哪个操作放行哪个平台由 moderate.mjs 的 MOD_SUPPORT 决定
@@ -11,6 +12,7 @@ export const MODERATE_FILES = { Bili: 'bili-moderate.mjs', Douyin: 'douyin-moder
 const MODERATE_OPS = new Set(['delete', 'block', 'deleteConversation']);
 // B站走接口，几秒就完；页面平台打开后台、切作品要 10 到 60 秒（S0）
 export const WRITE_TIMEOUT_MS = { Bili: 2 * 60_000, Douyin: 6 * 60_000, Channels: 6 * 60_000, XiaoHongShu: 6 * 60_000 };
+export const LEASE_MS = { Bili: 2 * WRITE_TIMEOUT_MS.Bili + VCAT_BUDGET_MS };
 const SCRIPT = 'const m = await import(params.moduleUrl);\nreturn m.runInSpace(task, params);';
 
 export const writerModuleUrl = (code, op) => {
@@ -24,4 +26,11 @@ export async function runWriterInSpace({ account, params }, { runner } = {}) {
   const run = runner ?? (await import('../../../ego-runner/index.mjs')).runEgoTask;
   return run({ space: account.spaceName, profileId: account.profileId ?? 'Profile 5', timeoutMs: WRITE_TIMEOUT_MS[account.platformCode],
     params: { ...params, moduleUrl: writerModuleUrl(account.platformCode, params.op) }, script: SCRIPT });
+}
+
+export async function routeWriter(args, deps) {
+  if (args.account.platformCode === 'Bili' && ['reply', 'sendDM'].includes(args.params.op)) {
+    return runBiliWrite(args, deps);
+  }
+  return runWriterInSpace(args, deps);
 }

@@ -251,3 +251,36 @@ describe('B站 sendDM（假接口）', () => {
     assert.deepEqual([r.readBack.found, r.readBack.count], [true, 1]);
   });
 });
+
+test('T9 分阶段回读匹配全流程，排除他人回复并核对当前账号', async () => {
+  const { runBiliStage } = await import('../src/ops/engage/writers/bili.mjs');
+  for (const [params, full, insert] of [
+    [P(rootTarget), reply, (st) => {
+      st.threads[100].replies.push(
+        rp(1000, { root: 100, parent: 100, mid: '9002', text: '谢谢' }),
+        rp(1001, { root: 100, parent: 100, mid: ME, text: '谢谢' }),
+      );
+    }],
+    [D(), sendDM, (st) => {
+      st.msgs[777].push({ msg_seqno: '9007199254740993', sender_uid: ME, msg_type: 1, content: '{"content":"你好"}' });
+    }],
+  ]) {
+    const baseline = await full(fakeBili().api, params);
+    const staged = fakeBili();
+    if (params.op === 'sendDM') staged.st.msgs[777][0].msg_seqno = '9007199254740992';
+    const prep = await runBiliStage(staged.api, { ...params, stage: 'prepare' });
+    assert.deepEqual([prep.uidSeen, prep.ready, prep.sendAttempted], [ME, true, false]);
+    const ctx = JSON.parse(JSON.stringify(prep.ctx));
+    if (params.op === 'sendDM') assert.equal(ctx.lastSeq, '9007199254740992');
+    insert(staged.st);
+    const read = { ...params, stage: 'readback', ctx };
+    const outcome = await runBiliStage(staged.api, read);
+    assert.deepEqual([outcome.sendAttempted, outcome.readBack.found, outcome.readBack.count, outcome.readBack.nativeId],
+      [true, baseline.readBack.found, baseline.readBack.count, null]);
+    staged.st.mid = '123';
+    assert.deepEqual(await runBiliStage(staged.api, read), {
+      uidSeen: '123', sendAttempted: true, readBack: { found: false, count: 0, detail: 'uid-mismatch' },
+    });
+    assert.equal(staged.posts.length, 0);
+  }
+});

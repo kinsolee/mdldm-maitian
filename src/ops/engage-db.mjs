@@ -98,6 +98,7 @@ INSERT OR IGNORE INTO engage_baselines SELECT accountId, 'dms', min(firstSeenAt)
 `);
   // 本分支早期建的 actions 没有 targetLastAt
   addColumnIfMissing(db, 'actions', 'targetLastAt', 'TEXT');
+  for (const col of ['channel', 'channelNote']) addColumnIfMissing(db, 'actions', col, 'TEXT');
   for (const col of ['domLastAt', 'domSdkAt']) addColumnIfMissing(db, 'douyin_dm_baselines', col, 'TEXT');
   // dmSource 保存来源及暂缓原因；dom-check 等身份补齐，context-window 等进入首屏。NULL 兼容 main 的旧行。
   for (const col of ['dmSource', 'dmServer', 'dmClient', 'dmTime']) addColumnIfMissing(db, 'messages', col, 'TEXT');
