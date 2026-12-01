@@ -70,7 +70,28 @@ export function postsProblems(posts) {
 export const POSTS_MIN_DAYS = 30;
 
 // 每个平台最近一次（minDays 时还要天数够）ok 的采集；没有或太旧的放进 excluded
-function latestRuns(db, { maxAgeHours, now, minDays }) {
+function latestRuns(db, { maxAgeHours, now, minDays, window }) {
+  if (window) {
+    const cols = db.prepare('PRAGMA table_info(collect_runs)').all();
+    const order = 'ORDER BY finishedAt DESC, rowid DESC LIMIT 1';
+    const where = 'FROM collect_runs WHERE platformCode = ? AND finishedAt >= ? AND finishedAt <= ?';
+    const last = cols.length ? db.prepare(`SELECT result ${where} ${order}`) : null;
+    const canSelect = last && (!minDays || cols.some((c) => c.name === 'days'));
+    const ok = canSelect ? db.prepare(`SELECT runId, uid, finishedAt ${where} AND result = 'ok'${minDays ? ' AND days >= ?' : ''} ${order}`) : null;
+    const runs = [], excluded = [];
+    for (const platformCode of SCOPE) {
+      const bounds = [platformCode, window.since, window.until];
+      const selected = ok?.get(...bounds, ...(minDays ? [minDays] : []));
+      if (selected) runs.push({ platformCode, ...selected });
+      else {
+        const result = last?.get(...bounds)?.result;
+        const date = dateCn(Date.parse(window.since));
+        const requirement = minDays ? `采满 ${minDays} 天的` : '';
+        excluded.push({ platformCode, result: result ?? null, reason: `${date} 当天没有${requirement}成功采集（当天最后结果：${result ?? '无记录'}）` });
+      }
+    }
+    return { runs, excluded };
+  }
   const runs = [], excluded = [];
   const latest = db.prepare("SELECT runId, uid, finishedAt, days FROM collect_runs WHERE platformCode = ? AND result = 'ok' ORDER BY finishedAt DESC, rowid DESC LIMIT 1");
   const latestLong = db.prepare("SELECT runId, uid, finishedAt, days FROM collect_runs WHERE platformCode = ? AND result = 'ok' AND days >= ? ORDER BY finishedAt DESC, rowid DESC LIMIT 1");
@@ -101,11 +122,11 @@ function writeAtomic(file, list) {
  * 共用：取各平台最近一次 ok 的采集 → build(run) 出记录 → 校验 → 写文件。
  * 退出码：0 四个平台都导出；3 有平台没导出（太旧或没成功过）；1 一个都没有、或校验不合格（这两种都不写文件）。
  */
-function exportKind(db, kind, build, check, { out, date, maxAgeHours = DEFAULT_MAX_AGE_HOURS, now = Date.now, minDays } = {}) {
+function exportKind(db, kind, build, check, { out, date, maxAgeHours = DEFAULT_MAX_AGE_HOURS, now = Date.now, minDays, window } = {}) {
   if (date != null && !/^\d{8}$/.test(date)) throw new Error(`--date 要写成 YYYYMMDD：${date}`);
-  if (!(maxAgeHours > 0)) throw new Error(`--max-age-hours 要是正数：${maxAgeHours}`);
+  if (!window && !(maxAgeHours > 0)) throw new Error(`--max-age-hours 要是正数：${maxAgeHours}`);
   const file = path.join(out ?? shadowDir(), `${kind}-${date ?? dateCn(now()).replaceAll('-', '')}.json`);
-  const { runs, excluded } = latestRuns(db, { maxAgeHours, now, minDays });
+  const { runs, excluded } = latestRuns(db, { maxAgeHours, now, minDays, window });
   const exported = [], list = [];
   for (const run of runs) {
     const records = build(run);
@@ -121,9 +142,21 @@ function exportKind(db, kind, build, check, { out, date, maxAgeHours = DEFAULT_M
 }
 
 export function exportPosts(db, opts = {}) {
-  ensureWorksTables(db);   // 没采过的库也能跑（返回退出码 1）
-  const q = db.prepare('SELECT record FROM work_snapshots WHERE runId = ? AND platformCode = ? AND uid = ? ORDER BY rowid');
-  return exportKind(db, 'posts', (run) => q.all(run.runId, run.platformCode, run.uid).map((r) => JSON.parse(r.record)), postsProblems, { ...opts, minDays: POSTS_MIN_DAYS });
+  if (!opts.window) ensureWorksTables(db);   // 普通导出继续兼容没采过的库；历史导出只读
+  let q;
+  const build = (run) => {
+    q ??= db.prepare('SELECT record FROM work_snapshots WHERE runId = ? AND platformCode = ? AND uid = ? ORDER BY rowid');
+    return q.all(run.runId, run.platformCode, run.uid).map((r) => JSON.parse(r.record));
+  };
+  return exportKind(db, 'posts', build, postsProblems, { ...opts, minDays: POSTS_MIN_DAYS });
+}
+
+/** 只读预演：与历史作品导出使用同一套选取规则，作品数取实际快照。 */
+export function pickRuns(db, { window, minDays = POSTS_MIN_DAYS }) {
+  const { runs, excluded } = latestRuns(db, { window, minDays });
+  if (!runs.length) return { runs, excluded };
+  const q = db.prepare('SELECT COUNT(*) AS count FROM work_snapshots WHERE runId = ? AND platformCode = ? AND uid = ?');
+  return { runs: runs.map((r) => ({ ...r, count: q.get(r.runId, r.platformCode, r.uid).count })), excluded };
 }
 
 export function exportAccounts(db, opts = {}) {

@@ -7,8 +7,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { collectWorks } from '../src/ops/collect.mjs';
-import { exportPosts, exportAccounts } from '../src/ops/export.mjs';
+import { exportPosts, exportAccounts, pickRuns } from '../src/ops/export.mjs';
 import { openOpsDb } from '../src/ops/db.mjs';
 import { ensureWorksTables, saveCollected, recordRun } from '../src/ops/works-db.mjs';
 import { prepareDb, fakes, mapped, post, account, UIDS, PLATFORMS, SECRET } from './fixtures/ops-export/fake.mjs';
@@ -31,6 +32,39 @@ async function collected(byPlatform = {}, { now = T0, db = prepareDb(path.join(t
 }
 
 describe('导出', () => {
+  test('历史窗口包含边界，按 finishedAt 和 rowid 选最后一次长窗口，忽略新鲜度', () => {
+    const dbFile = path.join(tmp(), 'ops.db');
+    const db = prepareDb(dbFile);
+    ensureWorksTables(db);
+    const since = '2026-11-18T16:00:00.000Z', until = '2026-11-19T15:59:59.999Z';
+    for (const [runId, at, days] of [
+      ['before', '2026-11-18T15:59:59.999Z', 30],
+      ['start', since, 30],
+      ['tie-first', until, 30],
+      ['tie-last', until, 30],
+      ['short', until, 1],
+      ['after', '2026-11-19T16:00:00.000Z', 30],
+    ]) {
+      saveCollected(db, { runId, platformCode: 'Douyin', uid: UIDS.Douyin, at, posts: [post('Douyin', runId)], account: account('Douyin') });
+      recordRun(db, { runId, platformCode: 'Douyin', uid: UIDS.Douyin, startedAt: at, finishedAt: at, result: 'ok', days });
+    }
+    assert.deepEqual(read(exportPosts(db, { out: tmp(), now: () => T0 + 24 * H }).file).map((p) => p.postId), ['after']);
+    db.close();
+
+    const ro = new DatabaseSync(dbFile, { readOnly: true });
+    try {
+      const window = { since, until };
+      const plan = pickRuns(ro, { window });
+      assert.deepEqual(plan.runs.map(({ runId, count }) => [runId, count]), [['tie-last', 1]]);
+      const r = exportPosts(ro, { window, out: tmp(), date: '20261119', maxAgeHours: 1, now: () => T0 + 100 * H });
+      assert.equal(r.exitCode, 3);
+      assert.deepEqual(r.excluded, plan.excluded);
+      assert.deepEqual(read(r.file).map((p) => p.postId), ['tie-last']);
+      const midnight = pickRuns(ro, { window: { since, until: since } });
+      assert.deepEqual(midnight.runs.map(({ runId }) => runId), ['start']);
+    } finally { ro.close(); }
+  });
+
   test('每个平台取最近一次 ok：顶层数组，字段名和顺序原样，四个平台都在 → 退出码 0', async () => {
     const db = await collected();
     // 第二次：抖音的作品数变了；小红书失败（导出仍用它上一次 ok 的）

@@ -15,7 +15,7 @@ import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { ROOT, opsDbPath, shadowDir } from '../../src/ops/paths.mjs';
-import { dateCn, POSTS_MIN_DAYS } from '../../src/ops/export.mjs';
+import { dateCn, exportPosts, pickRuns, POSTS_MIN_DAYS } from '../../src/ops/export.mjs';
 import { stableNodeExecPath } from '../../src/ops/node-bin.mjs';
 import { PRECHECK_OK } from './inbox.mjs';
 
@@ -34,6 +34,7 @@ const MP_LOGIN = '公众号后台在 Ego 里未登录：在 Ego 里扫码登录 
 
 const USAGE = `用法：node integrations/cindy/daily.mjs check|run|status|plan [--closer <收口脚本>] [--vault <知识库根>] [--dashboard-data <看板 data.js>] [--state <状态文件>] [--retry-waiting] [--json]
   --closer 不传（也没有 MAITIAN_DAILY_CLOSER）时只做采集，回填写「未配置」。
+  --date YYYY-MM-DD：plan 预演或 run 补历史，只接受台北今天之前的日期；run 必须显式传 --closer。
   --retry-waiting：手动补跑时用，连「在等负责人」的平台也重试一次；重试后还不行照样提醒。
   路径也能用环境变量改：MAITIAN_OPS_DB、MAITIAN_OPS_SHADOW_DIR、MAITIAN_DAILY_VAULT、MAITIAN_DAILY_DASHBOARD、MAITIAN_DAILY_STATE、MAITIAN_DAILY_CLOSER。`;
 
@@ -80,8 +81,8 @@ function readDb(file, sinceIso, now) {
   } finally { db.close(); }
 }
 
-/** 数据笔记（frontmatter type 为「平台数据」）：platform、post_id、fetched_at、daily_fetched_at。 */
-export function scanNotes(vault) {
+/** 数据笔记（frontmatter type 为「平台数据」），可选读取抓取记录日期。 */
+export function scanNotes(vault, { history = false } = {}) {
   const base = path.join(vault, '10.个人IP', '数据', '平台数据');
   const out = [];
   const walk = (dir) => {
@@ -91,20 +92,40 @@ export function scanNotes(vault) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) walk(p);
       else if (e.name.endsWith('.md')) {
-        const m = /^---\n([\s\S]*?)\n---/.exec(fs.readFileSync(p, 'utf8'));
+        const raw = fs.readFileSync(p, 'utf8');
+        const m = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(raw);
         if (!m) continue;
         const fm = {};
         for (const line of m[1].split('\n')) {
           const kv = /^([A-Za-z_]\w*):\s?(.*)$/.exec(line);
-          if (kv) fm[kv[1]] = kv[2].trim().replace(/^"(.*)"$/, '$1');
+          if (kv) fm[kv[1]] = kv[2].trim().replace(/^"(.*)"$|^'(.*)'$/, '$1$2');
         }
-        if (fm.type === '平台数据') out.push({ platform: fm.platform, postId: String(fm.post_id ?? ''), fetchedAt: fm.fetched_at || '', dailyFetchedAt: fm.daily_fetched_at || '' });
+        if (fm.type !== '平台数据') continue;
+        const note = { platform: fm.platform, postId: String(fm.post_id ?? ''), fetchedAt: fm.fetched_at || '', dailyFetchedAt: fm.daily_fetched_at || '' };
+        if (history) {
+          const section = raw.slice(m[0].length).split(/^##[ \t]+抓取记录[ \t]*\r?$/m)[1]?.split(/^#{1,2}[ \t]/m)[0] ?? '';
+          note.file = p;
+          note.rowDates = [...section.matchAll(/^\| (20\d{2}-\d{2}-\d{2})(?=[ \t|])/gm)].map((r) => r[1]);
+        }
+        out.push(note);
       }
     }
   };
   walk(base);
   return out;
 }
+
+function notePlatforms(notes) {
+  const byId = new Map();
+  for (const n of notes) {
+    if (!byId.has(n.postId)) byId.set(n.postId, new Set());
+    byId.get(n.postId).add(n.platform);
+  }
+  return byId;
+}
+
+const conflictsWithNote = (byId, post) => [...(byId.get(String(post.postId)) ?? [])].some((p) => p !== NOTE_PLATFORM[post.platform]);
+const conflictText = (post) => `${LABEL[post.platform]}作品 ${post.postId} 在别的平台也有同 ID 的数据笔记，回填会写错笔记：先改正那篇笔记的 platform 或 post_id`;
 
 /** 当天的影子导出：两份文件都在、都是数组、每条作品有 postId 和四个平台之一，才算可用。 */
 function readExport(postsFile, accountsFile) {
@@ -193,19 +214,18 @@ export function buildPlan(cfg, state, { retryWaiting = false } = {}) {
   const keyOf = (platformCn, id) => `${platformCn}\u0000${id}`;
   // 同一条作品可能有两篇笔记（backfill.py 只更新它先找到的那篇），有一篇今天抓过就算回填过；按平台 + post_id 认
   const fetchedToday = new Set(notes.filter((n) => isToday(n.fetchedAt)).map((n) => keyOf(n.platform, n.postId)));
-  const platformsById = new Map();
-  for (const n of notes) platformsById.set(n.postId, new Set([...(platformsById.get(n.postId) ?? []), n.platform]));
+  const platformsById = notePlatforms(notes);
 
   plan.backfill = {};
-  for (const [code, label] of PLATFORMS) {
+  for (const [code] of PLATFORMS) {
     if (collect[code].status === 'off') { plan.backfill[code] = { status: 'off' }; continue; }
     if (collect[code].status !== 'done' || closerState === 'blocked') { plan.backfill[code] = { status: 'blocked' }; continue; }
     const mine = plan.posts.filter((p) => p.platform === code);
     const notDone = mine.filter((p) => !fetchedToday.has(keyOf(NOTE_PLATFORM[code], String(p.postId))));
     // backfill.py 按 post_id 找笔记、不看平台：别的平台有同 ID 的笔记时会写错，不传，提醒一次
-    const conflicts = notDone.filter((p) => [...(platformsById.get(String(p.postId)) ?? [])].some((x) => x !== NOTE_PLATFORM[code]));
+    const conflicts = notDone.filter((p) => conflictsWithNote(platformsById, p));
     const pending = notDone.filter((p) => !conflicts.includes(p));
-    for (const p of conflicts) plan.issues.push({ key: `conflict:${code}:${p.postId}`, status: 'waiting', need: `${label}作品 ${p.postId} 在别的平台也有同 ID 的数据笔记，回填会写错笔记：先改正那篇笔记的 platform 或 post_id` });
+    for (const p of conflicts) plan.issues.push({ key: `conflict:${code}:${p.postId}`, status: 'waiting', need: conflictText(p) });
     plan.backfill[code] = { status: pending.length ? closerState ?? 'todo' : 'done', posts: mine.length, pending: pending.length, pendingPosts: pending, ...(conflicts.length ? { conflicts: conflicts.length } : {}) };
   }
 
@@ -370,6 +390,106 @@ function runChild(cfg, cmd, args, { env, timeoutMs }) {
 
 const short = (s, n = 300) => (String(s ?? '').length > n ? `${String(s).slice(0, n)}…` : String(s ?? ''));
 
+function historyWindow(date, now) {
+  const start = Date.parse(`${date}T00:00:00+08:00`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith('0000-') || !Number.isFinite(start) || dateCn(start) !== date) {
+    throw new Error('--date 必须是 YYYY-MM-DD 格式的真实日期');
+  }
+  if (date >= dateCn(now)) throw new Error('--date 必须早于台北今天');
+  return { since: new Date(start).toISOString(), until: new Date(start + 86_400_000 - 1).toISOString() };
+}
+
+function readHistoryDb(cfg, read) {
+  const db = new DatabaseSync(cfg.opsDb, { readOnly: true, timeout: 5000 });
+  try {
+    db.exec('BEGIN');
+    return read(db);
+  } finally { db.close(); }
+}
+
+const excludedLines = (excluded) => excluded.map(({ platformCode, result, reason }) => (
+  `${LABEL[platformCode]}：${reason}${platformCode === 'Channels' && result === 'out' ? '，当天未登录，没有数据' : ''}`
+));
+
+function historyDashboard(cfg, compact) {
+  let files = [];
+  try { files = fs.readdirSync(cfg.shadow); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  const date = files.map((f) => /^posts-(\d{8})\.json$/.exec(f)?.[1]).filter((d) => d && d > compact).sort().at(-1);
+  if (!date) throw new Error('没有日期晚于补录日期的影子导出，请先跑今天的 run');
+  const postsFile = path.join(cfg.shadow, `posts-${date}.json`);
+  const accountsFile = path.join(cfg.shadow, `accounts-${date}.json`);
+  const exported = readExport(postsFile, accountsFile);
+  if (exported.missing || exported.problem) throw new Error(`看板影子导出不可用（${exported.problem ?? '缺同日 accounts 文件'}），请先跑今天的 run`);
+  return { postsFile, accountsFile, exported };
+}
+
+function verifyHistory(before, after, posts, date) {
+  const errors = [];
+  const afterByFile = new Map(after.map((n) => [n.file, n]));
+  const beforeFiles = new Set(before.map((n) => n.file));
+  for (const n of before) {
+    const current = afterByFile.get(n.file);
+    if (!current || n.fetchedAt !== current.fetchedAt || n.dailyFetchedAt !== current.dailyFetchedAt) {
+      errors.push(`笔记读回失败，fetched_at 或 daily_fetched_at 变动：${path.basename(n.file)}`);
+    }
+  }
+  for (const n of after) if (!beforeFiles.has(n.file)) errors.push(`补历史时新建了数据笔记：${path.basename(n.file)}`);
+  const key = (platform, id) => `${platform}\u0000${id}`;
+  const hadNote = new Set(before.map((n) => key(n.platform, n.postId)));
+  const hasRow = new Set(after.filter((n) => n.rowDates.includes(date)).map((n) => key(n.platform, n.postId)));
+  for (const p of posts) {
+    const id = key(NOTE_PLATFORM[p.platform], p.postId);
+    if (hadNote.has(id) && !hasRow.has(id)) errors.push(`笔记读回缺少 ${date} 抓取记录：${LABEL[p.platform]} ${p.postId}`);
+  }
+  return errors;
+}
+
+async function runHistory(cfg, date, window) {
+  const compact = date.replaceAll('-', '');
+  const out = path.join(path.dirname(cfg.state), 'backfill');
+  const ex = readHistoryDb(cfg, (db) => exportPosts(db, { window, out, date: compact }));
+  const summary = [`补历史 ${date}`, ...excludedLines(ex.excluded), '补历史不抓公众号（后台只给当下的累计阅读）'];
+  if (!ex.file) return { ok: false, text: [...summary, ex.message, ...(ex.problems ?? [])].join('\n') };
+
+  const before = scanNotes(cfg.vault, { history: true });
+  const byId = notePlatforms(before);
+  const errors = [], posts = [];
+  for (const p of JSON.parse(fs.readFileSync(ex.file, 'utf8'))) {
+    if (conflictsWithNote(byId, p)) errors.push(conflictText(p));
+    else posts.push(p);
+  }
+  let dashboard;
+  try { dashboard = historyDashboard(cfg, compact); }
+  catch (e) { return { ok: false, text: [...summary, ...errors, e.message].join('\n') }; }
+
+  const asOf = new Date(Math.max(...ex.exported.map((r) => Date.parse(r.finishedAt))) + 8 * 3600_000)
+    .toISOString().slice(0, 16).replace('T', ' ');
+  const subset = path.join(out, `daily-backfill-posts-${compact}.json`);
+  fs.writeFileSync(subset, JSON.stringify(posts));
+  const args = ['--posts', subset, '--vault', cfg.vault, '--source', '麦田', '--history-only', '--as-of', asOf,
+    '--dashboard-posts', dashboard.postsFile, '--accounts', dashboard.accountsFile, '--skip-channels', '--skip-mp', '--no-llm'];
+  const r = await runChild(cfg, [cfg.closer], args, { env: { ...process.env, PATH: cfg.childPath }, timeoutMs: cfg.closerTimeoutMs });
+  const s = r.json;
+  if (r.code !== 0) errors.push(`收口脚本失败（退出码 ${r.code}）：${short(r.err || r.out)}`);
+  if (Array.isArray(s?.errors)) errors.push(...s.errors.filter(Boolean).map(String));
+  const h = s?.backfill?.history;
+  if (['inserted', 'skipped_existing', 'no_note'].every((k) => Array.isArray(h?.[k]))) {
+    for (const { platformCode: code } of ex.exported) {
+      const count = (k) => h[k].filter((row) => row?.platform === code).length;
+      summary.push(`${LABEL[code]}：插入 ${count('inserted')} 条、已有跳过 ${count('skipped_existing')} 条、没有笔记 ${count('no_note')} 条`);
+    }
+  } else if (r.code === 0) errors.push('收口脚本没有返回历史回填计数');
+  const appended = s?.feishu?.history_appended;
+  if (Number.isInteger(appended) && appended >= 0) summary.push(`飞书抓取记录追加 ${appended} 条`);
+  else if (r.code === 0) errors.push('收口脚本没有返回飞书抓取记录追加数');
+  const dash = mtime(cfg.dashboard);
+  if (s?.dashboard?.refresh?.skipped) errors.push(`看板没刷新：${s.dashboard.refresh.skipped}`);
+  else if (dash != null && dash >= dashboard.exported.newest) summary.push(`看板 mtime：${new Date(dash).toISOString()}`);
+  else if (r.code === 0) errors.push('看板 data.js 缺失或比影子导出旧');
+  errors.push(...verifyHistory(before, scanNotes(cfg.vault, { history: true }), posts, date));
+  return { ok: errors.length === 0, text: [...summary, ...errors.map((e) => `出错：${e}`)].join('\n') };
+}
+
 async function runOnce(cfg) {
   const today = dateCn(cfg.now);
   const t0 = Date.now();
@@ -501,20 +621,33 @@ async function runOnce(cfg) {
 // ---------- 入口 ----------
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
-  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: {
-    closer: { type: 'string' }, vault: { type: 'string' }, 'dashboard-data': { type: 'string' }, state: { type: 'string' },
-    'retry-waiting': { type: 'boolean', default: false }, json: { type: 'boolean', default: false },
-  } });
-  const [mode] = positionals;
   const write = (s) => process.stdout.write(`${s}\n`);
+  const frame = (text) => write(JSON.stringify({ protocol: PROTOCOL, type: 'complete', resultText: text.slice(0, 8000) }));
+  let parsed;
+  try {
+    parsed = parseArgs({ args: argv, allowPositionals: true, options: {
+      closer: { type: 'string' }, vault: { type: 'string' }, 'dashboard-data': { type: 'string' }, state: { type: 'string' },
+      date: { type: 'string' }, 'retry-waiting': { type: 'boolean', default: false }, json: { type: 'boolean', default: false },
+    } });
+  } catch (e) {
+    if (argv[0] === 'run') frame(e.message);
+    process.stderr.write(`${e.message}\n`);
+    return 1;
+  }
+  const { values, positionals: [mode] } = parsed;
+  if (values.date != null && !['run', 'plan'].includes(mode)) {
+    process.stderr.write(`--date 只适用于 run 和 plan。\n${USAGE}\n`);
+    return 1;
+  }
   if (mode === 'run') {
-    const frame = (text) => write(JSON.stringify({ protocol: PROTOCOL, type: 'complete', resultText: text.slice(0, 8000) }));
     let cfg = null, token = null;
     try {
       cfg = readConfig(values, env);
+      const window = values.date == null ? null : historyWindow(values.date, cfg.now);
+      if (window && !values.closer) throw new Error('run --date 必须显式传 --closer');
       token = takeLock(cfg);
       if (!token) { frame('另一轮还在跑，本轮跳过。'); return 0; }
-      const r = await runOnce(cfg);
+      const r = window ? await runHistory(cfg, values.date, window) : await runOnce(cfg);
       frame(r.text);
       if (!r.ok) process.stderr.write(`\n${r.text}\n`);
       return r.ok ? 0 : 1;
@@ -526,6 +659,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     } finally { if (cfg && token) releaseLock(cfg, token); }
   }
   const cfg = readConfig(values, env);
+  if (mode === 'plan' && values.date != null) {
+    const window = historyWindow(values.date, cfg.now);
+    const { runs, excluded } = readHistoryDb(cfg, (db) => pickRuns(db, { window }));
+    if (values.json) write(JSON.stringify({ date: values.date, runs, excluded }, null, 1));
+    else write([`补历史预演 ${values.date}`, ...runs.map((r) => `${LABEL[r.platformCode]}：${r.runId}，finishedAt ${r.finishedAt}，${r.count} 条作品`), ...excludedLines(excluded)].join('\n'));
+    return 0;
+  }
   const today = dateCn(cfg.now);
   if (mode === 'check') {
     if (lockLive(lockFile(cfg))) { write(`另一轮还在跑，跳过\n${PRECHECK_OK}`); return 2; }
