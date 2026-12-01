@@ -617,7 +617,10 @@ describe('补指定日期', () => {
     run.run('prior', 'Channels', '2026-11-23T15:59:59.999Z', '2026-11-23T15:59:59.999Z', 'ok', 30);
     run.run('out', 'Channels', latest, latest, 'out', 30);
     fs.mkdirSync(t.shadow);
-    for (const [file, data] of [[postsToday, POSTS], [accountsToday, [{}]]]) {
+    for (const [file, data] of [
+      [postsToday, POSTS.map((post) => ({ ...post, snapshotFinishedAt: later(T10, -4) }))],
+      [accountsToday, [{ updateTime: '2026-11-25 09:56:49' }, { updateTime: '2026-11-25 09:54:00' }]],
+    ]) {
       const p = path.join(t.shadow, file);
       fs.writeFileSync(p, JSON.stringify(data));
       const at = new Date(later(T10, -5));
@@ -666,8 +669,6 @@ describe('补指定日期', () => {
     const t = historySetup();
     const postsFile = path.join(t.shadow, postsToday);
     const accountsFile = path.join(t.shadow, accountsToday);
-    const accountsTime = new Date('2026-11-25T01:56:49Z');
-    fs.utimesSync(accountsFile, accountsTime, accountsTime);
     const inputTimes = [postsFile, accountsFile].map((file) => fs.statSync(file).mtimeMs);
     const before = fs.readFileSync(t.note, 'utf8');
     const r = t.cli('run', args);
@@ -761,19 +762,49 @@ describe('补指定日期', () => {
     assert.deepEqual(fs.readFileSync(t.note), original);
   });
 
-  test('当天影子文件早于看板 syncedAt，写笔记前停止', () => {
+  for (const [kind, name, file, records] of [
+    ['posts', '作品快照旧、账号文件较新，写笔记前停止', postsToday,
+      POSTS.map((post) => ({ ...post, snapshotFinishedAt: later(T10, -20) }))],
+    ['accounts', '旧账号快照重新导出后，写笔记前停止', accountsToday,
+      [{ updateTime: '2026-11-25 09:40:00' }]],
+  ]) {
+    test(name, () => {
+      const t = historySetup();
+      const original = fs.readFileSync(t.note);
+      const dashboard = "window.DASH = {meta: {syncedAt: '2026-11-25 09:56'}};";
+      fs.writeFileSync(t.dashboard, dashboard);
+      const shadowFile = path.join(t.shadow, file);
+      fs.writeFileSync(shadowFile, JSON.stringify(records));
+      for (const name of [postsToday, accountsToday]) {
+        fs.utimesSync(path.join(t.shadow, name), new Date(T10), new Date(T10));
+      }
+      const r = t.cli('run', args);
+      assert.equal(r.code, 1);
+      const text = frame(r.stdout).resultText;
+      assert.ok(text.includes(kind + ' 影子快照（2026-11-25 09:40）比看板 syncedAt 2026-11-25 09:56 旧'));
+      assert.match(text, /先跑今天的 run.*hub ops export posts.*hub ops export accounts/);
+      assert.deepEqual(t.calls(), []);
+      assert.deepEqual(fs.readFileSync(t.note), original);
+      assert.equal(fs.readFileSync(t.dashboard, 'utf8'), dashboard);
+    });
+  }
+
+  test('有 syncedAt 时，旧格式作品影子缺来源时间须重新导出', () => {
     const t = historySetup();
-    const original = fs.readFileSync(t.note);
-    const dashboard = "window.DASH = {meta: {syncedAt: '2026-11-25 09:56'}};";
-    fs.writeFileSync(t.dashboard, dashboard);
-    const olderMtime = new Date(later(T10, -10));
-    fs.utimesSync(t.dashboard, olderMtime, olderMtime);
+    fs.writeFileSync(path.join(t.shadow, postsToday), JSON.stringify(POSTS));
+    fs.writeFileSync(t.dashboard, 'window.DASH = {"meta":{"syncedAt":"2026-11-25 09:56"}};');
     const r = t.cli('run', args);
     assert.equal(r.code, 1);
-    assert.match(frame(r.stdout).resultText, /比看板 syncedAt 2026-11-25 09:56 旧.*先跑今天的 run/);
+    assert.match(frame(r.stdout).resultText, /posts 影子缺少有效的快照来源时间/);
     assert.deepEqual(t.calls(), []);
-    assert.deepEqual(fs.readFileSync(t.note), original);
-    assert.equal(fs.readFileSync(t.dashboard, 'utf8'), dashboard);
+  });
+
+  test('收口返回冲突时，摘要包含原因和相对路径', () => {
+    const file = '10.个人IP/数据/平台数据/草稿.md';
+    const t = historySetup({ historyConflicts: [{ file, reason: 'note_type_mismatch' }] });
+    const r = t.cli('run', args);
+    assert.equal(r.code, 1);
+    assert.ok(frame(r.stdout).resultText.includes('历史回填冲突：' + file + '（note_type_mismatch）'));
   });
 
   test('缺少 syncedAt 时回退到 mtime 并在摘要说明', () => {

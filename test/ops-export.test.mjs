@@ -65,7 +65,7 @@ describe('导出', () => {
     } finally { ro.close(); }
   });
 
-  test('每个平台取最近一次 ok：顶层数组，字段名和顺序原样，四个平台都在 → 退出码 0', async () => {
+  test('每个平台取最近一次 ok：顶层数组保留作品字段并附来源时间，四个平台都在 → 退出码 0', async () => {
     const db = await collected();
     // 第二次：抖音的作品数变了；小红书失败（导出仍用它上一次 ok 的）
     await collected({ Douyin: mapped('Douyin', { posts: [post('Douyin', 'D1', { view: 7 }), post('Douyin', 'D2')] }), XiaoHongShu: { ok: false, reason: 'exit-code' } }, { db, now: T0 + H });
@@ -76,7 +76,10 @@ describe('导出', () => {
     const list = read(r.file);
     assert.ok(Array.isArray(list));
     assert.deepEqual(list.map((p) => `${p.platform}:${p.postId}`).sort(), ['Bili:Bili-1', 'Channels:Channels-1', 'Douyin:D1', 'Douyin:D2', 'XiaoHongShu:XiaoHongShu-1'].sort());
-    assert.deepEqual(Object.keys(list.find((p) => p.postId === 'D1')), Object.keys(post('Douyin', 'D1')));
+    for (const { snapshotFinishedAt, ...record } of list) {
+      assert.equal(snapshotFinishedAt, r.exported.find((run) => run.platformCode === record.platform).finishedAt);
+      assert.deepEqual(Object.keys(record), Object.keys(post(record.platform, record.postId)));
+    }
     assert.equal(list.find((p) => p.postId === 'D1').view, 7);
     assert.ok(!fs.readFileSync(r.file, 'utf8').includes(SECRET));
     assert.deepEqual(fs.readdirSync(out), ['posts-20261119.json'], '不留临时文件');

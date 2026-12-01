@@ -125,8 +125,8 @@ function finish() {
   else {
     const platforms = [...new Set(dashPosts.map((p) => p.platform))].sort();
     if (history) {
-      const newest = Math.max(...['--dashboard-posts', '--accounts'].map((flag) => fs.statSync(opt(flag)).mtimeMs));
-      const syncedAt = new Date(newest + 8 * 3600_000).toISOString().slice(0, 16).replace('T', ' ');
+      const accounts = JSON.parse(fs.readFileSync(opt('--accounts'), 'utf8'));
+      const syncedAt = accounts.map(({ updateTime }) => updateTime.replace('T', ' ')).sort().at(-1).slice(0, 16);
       fs.writeFileSync(dash, `window.DASH = ${JSON.stringify({ meta: { syncedAt }, platforms })};\n`);
     } else fs.writeFileSync(dash, `window.DATA = ${JSON.stringify(platforms)};\n`);
     fs.utimesSync(dash, now, now);
@@ -135,6 +135,7 @@ function finish() {
   if (c.extraError) errors.push(c.extraError);   // 说不清是哪一步的错
   const status = errors.length ? 4 : 0;
   if (c.garbage) { console.log('Traceback (most recent call last): 不是 JSON'); process.exit(4); }
+  if (history && c.historyConflicts) history.conflicts.push(...c.historyConflicts);
   const backfill = history
     ? { mode: 'history', as_of: opt('--as-of'), fetched_at: opt('--as-of'), created: [], updated: [],
         history: c.historyResult ?? history, card_writeback: { skipped: [{ reason: '补历史行不回写选题卡' }], errors: [] } }

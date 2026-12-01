@@ -1,5 +1,5 @@
 // 导出给下游（vcat-backfill/backfill.py、kinso-dashboard/refresh.py）读的 posts-YYYYMMDD.json、accounts-YYYYMMDD.json，
-// 和小V猫导出同形：顶层数组，作品记录原样写出。下游取目录里最新一份，所以宁可不写也不写残缺、空的文件。
+// 和小V猫导出同形：顶层数组。作品附上来源采集的完成时间，供历史回填检查。下游取目录里最新一份。
 import fs from 'node:fs';
 import path from 'node:path';
 import { ensureWorksTables } from './works-db.mjs';
@@ -155,7 +155,9 @@ export function exportPosts(db, opts = {}) {
   let q;
   const build = (run) => {
     q ??= db.prepare('SELECT record FROM work_snapshots WHERE runId = ? AND platformCode = ? AND uid = ? ORDER BY rowid');
-    return q.all(run.runId, run.platformCode, run.uid).map((r) => JSON.parse(r.record));
+    return q.all(run.runId, run.platformCode, run.uid).map((r) => ({
+      ...JSON.parse(r.record), snapshotFinishedAt: run.finishedAt,
+    }));
   };
   return exportKind(db, 'posts', build, postsProblems, { ...opts, minDays: POSTS_MIN_DAYS });
 }

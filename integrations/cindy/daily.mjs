@@ -146,7 +146,7 @@ function readExport(postsFile, accountsFile) {
   if (!problem && !posts) problem = `${path.basename(postsFile)} 不是作品数组`;
   if (!problem && posts.some((p) => !p || p.postId == null || !LABEL[p.platform])) problem = `${path.basename(postsFile)} 有作品缺 postId 或平台不对`;
   if (!problem && (!Array.isArray(acc) || acc.length === 0)) problem = `${path.basename(accountsFile)} 不是非空的账号数组`;
-  return { at, newest, postsAt, sig, posts: problem ? [] : posts, problem };
+  return { at, newest, postsAt, accountsAt, sig, posts: problem ? [] : posts, accounts: acc, problem };
 }
 
 const onPath = (cmd, PATH) => PATH.split(':').some((d) => { try { fs.accessSync(path.join(d, cmd), fs.constants.X_OK); return true; } catch { return false; } });
@@ -418,6 +418,17 @@ const excludedLines = (excluded) => excluded.map(({ platformCode, result, reason
 ));
 
 const taipeiMinute = (ms) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 16).replace('T', ' ');
+const HISTORY_EXPORT_HINT = '请先跑今天的 run，或手动执行 hub ops export posts / hub ops export accounts';
+
+function snapshotMinute(records, field, pattern, parse) {
+  const minutes = records.map((record) => {
+    const value = record?.[field];
+    if (typeof value !== 'string' || !pattern.test(value)) return null;
+    const at = parse(value);
+    return Number.isFinite(at) ? taipeiMinute(at) : null;
+  });
+  return minutes.length && minutes.every(Boolean) ? minutes.sort().at(-1) : null;
+}
 
 function dashboardSyncedAt(file) {
   let prefix;
@@ -439,14 +450,22 @@ function historyDashboard(cfg, summary) {
   const postsFile = path.join(cfg.shadow, `posts-${date}.json`);
   const accountsFile = path.join(cfg.shadow, `accounts-${date}.json`);
   const exported = readExport(postsFile, accountsFile);
-  if (exported.missing || exported.problem) throw new Error(`今天的看板影子导出不可用（${exported.problem ?? '缺同日 posts 或 accounts 文件'}），请先跑今天的 run`);
+  if (exported.missing || exported.problem) throw new Error(`今天的看板影子导出不可用（${exported.problem ?? '缺同日 posts 或 accounts 文件'}），${HISTORY_EXPORT_HINT}`);
   const syncedAt = dashboardSyncedAt(cfg.dashboard);
   if (syncedAt) {
-    if (taipeiMinute(exported.newest) < syncedAt) throw new Error(`今天的影子导出比看板 syncedAt ${syncedAt} 旧，请先跑今天的 run`);
+    const postsMinute = snapshotMinute(exported.posts, 'snapshotFinishedAt', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/, Date.parse);
+    const accountsMinute = snapshotMinute(exported.accounts, 'updateTime', /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?$/,
+      (value) => Date.parse(`${value.replace(' ', 'T')}+08:00`));
+    for (const [kind, minute] of [['posts', postsMinute], ['accounts', accountsMinute]]) {
+      if (!minute) throw new Error(`今天的 ${kind} 影子缺少有效的快照来源时间，${HISTORY_EXPORT_HINT}`);
+      if (minute < syncedAt) throw new Error(`今天的 ${kind} 影子快照（${minute}）比看板 syncedAt ${syncedAt} 旧，${HISTORY_EXPORT_HINT}`);
+    }
   } else {
-    summary.push('看板 data.js 未读到 syncedAt，改用 posts 与 data.js 的 mtime 判断新旧');
+    summary.push('看板 data.js 未读到 syncedAt，改用 posts、accounts 与 data.js 的 mtime 判断新旧');
     const dash = mtime(cfg.dashboard);
-    if (dash != null && exported.postsAt < dash) throw new Error('今天的 posts 影子导出比当前看板 data.js 旧，请先跑今天的 run');
+    for (const [kind, at] of [['posts', exported.postsAt], ['accounts', exported.accountsAt]]) {
+      if (dash != null && at < dash) throw new Error(`今天的 ${kind} 影子导出比当前看板 data.js 旧，${HISTORY_EXPORT_HINT}`);
+    }
   }
   return { postsFile, accountsFile, exported };
 }
@@ -539,6 +558,9 @@ async function runHistory(cfg, date, window) {
   if (r.code !== 0) errors.push(`收口脚本失败（退出码 ${r.code}）：${short(r.err || r.out)}`);
   if (Array.isArray(s?.errors)) errors.push(...s.errors.filter(Boolean).map(String));
   const h = s?.backfill?.history;
+  if (Array.isArray(h?.conflicts)) {
+    for (const conflict of h.conflicts) errors.push(`历史回填冲突：${conflict.file}（${conflict.reason}）`);
+  }
   if (['inserted', 'skipped_existing', 'no_note'].every((k) => Array.isArray(h?.[k]))) {
     const keys = ['inserted', 'skipped_existing', 'no_note'];
     if (keys.some((k) => h[k].some((row) => !ex.exported.some((run) => run.platformCode === row?.platform_code)))) {
