@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 假的收口脚本（代替 ~/.hermes/scripts/content-data-daily.sh）：参数和真脚本一样，按 DAILY_FAKE 场景文件的 closer 段决定每一步成败。
-// 笔记那步和真的 backfill.py 一样不幂等：按 post_id 找第一篇笔记（不看平台），更新 fetched_at 并在正文追加一行抓取记录。
+// 普通模式更新 fetched_at 并追加抓取记录；历史模式只补已有笔记的历史行。
 // 视频号分日、公众号写进临时知识库，看板写临时 data.js（mtime 设成 MAITIAN_DAILY_NOW），飞书只记成败。
 // 每次调用把参数和看板拿到的平台追加到 DAILY_FAKE_LOG。
 import fs from 'node:fs';
@@ -24,15 +24,57 @@ fs.appendFileSync(process.env.DAILY_FAKE_LOG, `${JSON.stringify({ cmd: 'closer',
 
 fs.mkdirSync(dir, { recursive: true });
 const readNote = (file) => {
-  const m = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(fs.readFileSync(path.join(dir, file), 'utf8'));
-  return { fm: Object.fromEntries(m[1].split('\n').map((l) => /^(\w+): (.*)$/.exec(l)).filter(Boolean).map((x) => [x[1], x[2]])), body: m[2] };
+  const m = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/.exec(fs.readFileSync(path.join(dir, file), 'utf8'));
+  return { fm: Object.fromEntries(m[1].split(/\r?\n/).map((l) => /^(\w+): (.*)$/.exec(l)).filter(Boolean).map((x) => [x[1], x[2]])), body: m[2] };
 };
 const writeNote = (file, fm, body = '') => fs.writeFileSync(path.join(dir, file), `---\n${Object.entries(fm).map(([k, v]) => `${k}: ${v}`).join('\n')}\n---\n${body}`);
 const notes = () => fs.readdirSync(dir).filter((f) => f.endsWith('.md'));
+const history = has('--history-only') ? { inserted: [], skipped_existing: [], no_note: [], conflicts: [] } : null;
+
+function historyTable(raw) {
+  const newline = raw.includes('\r\n') ? '\r\n' : '\n';
+  const lines = raw.split(newline);
+  const heading = lines.findIndex((l) => l === '## 抓取记录');
+  if (heading < 0) {
+    if (lines.at(-1) === '') lines.pop();
+    if (lines.at(-1).trim() !== '---' && lines.at(-1).trim()) lines.push('');
+    lines.push('## 抓取记录', '', '| 抓取时间 | 播放/阅读 | 点赞 | 评论 | 转发 | 收藏 | 涨粉 | 其他 |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- |', '');
+    return { lines, start: lines.length - 1, end: lines.length - 1, newline };
+  }
+  let start = heading + 1;
+  while (lines[start] === '') start++;
+  start += 2;
+  let end = start;
+  while (lines[end]?.startsWith('|')) end++;
+  return { lines, start, end, newline };
+}
+
+function addHistory(p) {
+  const asOf = opt('--as-of');
+  const row = { post_id: String(p.postId), platform: CN[p.platform], platform_code: p.platform };
+  const matches = notes().filter((f) => readNote(f).fm.post_id === p.postId).map((f) => path.join(dir, f));
+  if (!matches.length) { history.no_note.push(row); return; }
+  const tables = matches.map((file) => ({ file, ...historyTable(fs.readFileSync(file, 'utf8')) }));
+  const existing = tables.find(({ lines, start, end }) => lines.slice(start, end).some((l) => l.startsWith(`| ${asOf.slice(0, 10)}`)));
+  if (existing) { history.skipped_existing.push({ ...row, file: path.relative(vault, existing.file) }); return; }
+  const { file, lines, start, end, newline } = tables[0];
+  const later = lines.slice(start, end).findIndex((l) => l.slice(2, 18) > asOf);
+  lines.splice(later < 0 ? end : start + later, 0, `| ${asOf} |`);
+  if (c.historyChangesFetchedAt) {
+    const index = lines.findIndex((l) => l.startsWith('fetched_at:'));
+    if (index >= 0) lines[index] = `fetched_at: "${asOf}"`;
+  }
+  if (c.historyChangesFrontmatter) lines.splice(1, 0, 'extra: changed');
+  if (c.historyAddsExtraRow) lines.splice(start, 0, '| 2026-11-22 10:00 |');
+  if (!c.historyMissingRow) fs.writeFileSync(file, lines.join(newline));
+  history.inserted.push({ ...row, file: path.relative(vault, file) });
+}
 
 if (c.backfill === 'fail') { console.log(JSON.stringify({ ok: false, step: 'backfill', errors: ['backfill.py 失败: 假的'] })); process.exit(3); }
 const limit = c.backfill === 'partial' ? Math.ceil(posts.length / 2) : posts.length;
 for (const p of posts.slice(0, limit)) {
+  if (history) { addHistory(p); continue; }
   const existing = notes().find((f) => readNote(f).fm.post_id === p.postId);
   if (existing) { const n = readNote(existing); writeNote(existing, { ...n.fm, fetched_at: `"${stamp}"` }, `${n.body}| ${stamp} |\n`); }
   else writeNote(`${p.postId}.md`, { type: '平台数据', platform: CN[p.platform], post_id: p.postId, fetched_at: `"${stamp}"` }, `| ${stamp} |\n`);
@@ -74,17 +116,30 @@ function finish() {
   let feishu = {};
   if (has('--skip-feishu')) feishu = { skipped: true };
   else if (c.feishu === 'fail') errors.push('feishu_sync.py: 假的飞书出错');
-  else feishu = { works_created: 0, works_updated: posts.length };
+  else feishu = { works_created: 0, works_updated: posts.length, ...(history && { history_appended: history.inserted.length }) };
 
   const dash = process.env.DAILY_FAKE_DASHBOARD;
   let dashboard = {};
   if (c.dashboard === 'fail') errors.push('工作台刷新: 假的看板出错');
   else if (c.dashboard === 'skipped') dashboard = { refresh: { skipped: '没有工作台工程' } };
-  else { fs.writeFileSync(dash, `window.DATA = ${JSON.stringify([...new Set(dashPosts.map((p) => p.platform))].sort())};\n`); fs.utimesSync(dash, now, now); }
+  else {
+    const platforms = [...new Set(dashPosts.map((p) => p.platform))].sort();
+    if (history) {
+      const accounts = JSON.parse(fs.readFileSync(opt('--accounts'), 'utf8'));
+      const syncedAt = accounts.map(({ updateTime }) => updateTime.replace('T', ' ')).sort().at(-1).slice(0, 16);
+      fs.writeFileSync(dash, `window.DASH = ${JSON.stringify({ meta: { syncedAt }, platforms })};\n`);
+    } else fs.writeFileSync(dash, `window.DATA = ${JSON.stringify(platforms)};\n`);
+    fs.utimesSync(dash, now, now);
+  }
 
   if (c.extraError) errors.push(c.extraError);   // 说不清是哪一步的错
   const status = errors.length ? 4 : 0;
   if (c.garbage) { console.log('Traceback (most recent call last): 不是 JSON'); process.exit(4); }
-  console.log(JSON.stringify({ ok: status === 0, exit_code: status, backfill: { created: [], updated_count: posts.length }, channels_daily: channels, mp, feishu, dashboard, errors }, null, 1));
+  if (history && c.historyConflicts) history.conflicts.push(...c.historyConflicts);
+  const backfill = history
+    ? { mode: 'history', as_of: opt('--as-of'), fetched_at: opt('--as-of'), created: [], updated: [],
+        history: c.historyResult ?? history, card_writeback: { skipped: [{ reason: '补历史行不回写选题卡' }], errors: [] } }
+    : { created: [], updated_count: posts.length };
+  console.log(JSON.stringify({ ok: status === 0, exit_code: status, backfill, channels_daily: channels, mp, feishu, dashboard, errors }, null, 1));
   process.exit(status);
 }

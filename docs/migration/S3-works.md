@@ -124,6 +124,17 @@ Cindy 起脚本时去掉密钥类环境变量，PATH 只有系统目录；命令
 - 排查：`status` 看每一步，`plan` 看下一次会做什么，都不写任何东西。
 - 回滚：在 Cindy 里暂停这条自动化。命令本身不改库、不改守护进程，停掉就回到手动。
 
+### 补某一天
+
+```sh
+node integrations/cindy/daily.mjs plan --date 2026-11-30
+node integrations/cindy/daily.mjs run --date 2026-11-30 --closer ~/.hermes/scripts/content-data-daily.sh
+```
+
+日期须早于台北今天。先用 `plan` 只读核对各平台选中的采集、完成时间、作品数和排除原因。回填取目标日台北时间内每个平台最后一次采满至少 30 天的成功快照，选中快照为零条的平台会排除。历史作品文件写到状态文件旁的 `backfill/` 目录。历史回填与当天流程共用锁，撞锁时退出码为 1。
+
+`run` 需要支持 `--history-only --as-of` 的新版收口脚本，以及台北今天的影子 posts 和同日 accounts 文件。作品取影子记录中来源采集的 `snapshotFinishedAt` 最大值，账号取 `updateTime` 最大值。两者各按台北时间截到分钟，与看板 `window.DASH.meta.syncedAt` 比较。任一来源时间缺失、无效或早于看板时，写笔记前停止。可先跑今天的正常 `run`，或用新版 `hub ops export posts` 和 `hub ops export accounts` 手动重新导出，旧版作品影子也须重新导出。读不到 `syncedAt` 时，分别比较两份影子与 `data.js` 的修改时间，并在摘要和收口日志注明。收口只给已有笔记补历史行，同日已有记录时跳过，视频号分日及公众号采集跳过。飞书同步历史记录，看板使用当天的影子文件刷新。运行摘要会报告 as-of、各平台选中的 runId、插入数、已有跳过数、没有笔记数、飞书追加数和看板更新时间。
+
 ## 和下游的关系
 
 - 下游现在读小V猫的导出（`vcat-backfill/posts-*.json`、`kinso-dashboard/raw/accounts-*.json`）。麦田的导出先写到 `data/ops-shadow/` 影子目录，不碰下游目录。什么时候把回填和看板切到这里，由主对话决定。
