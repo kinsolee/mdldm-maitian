@@ -662,8 +662,13 @@ describe('补指定日期', () => {
     assert.deepEqual(t.calls(), []);
   });
 
-  test('选择最后一次长窗口快照、保留最新看板、按顺序插行，重跑不改变笔记和状态', () => {
+  test('选择最后一次长窗口快照并按顺序插行，同一份影子文件重跑插入 0 条', () => {
     const t = historySetup();
+    const postsFile = path.join(t.shadow, postsToday);
+    const accountsFile = path.join(t.shadow, accountsToday);
+    const accountsTime = new Date('2026-11-25T01:56:49Z');
+    fs.utimesSync(accountsFile, accountsTime, accountsTime);
+    const inputTimes = [postsFile, accountsFile].map((file) => fs.statSync(file).mtimeMs);
     const before = fs.readFileSync(t.note, 'utf8');
     const r = t.cli('run', args);
     assert.equal(r.code, 0, r.stderr);
@@ -691,13 +696,15 @@ describe('补指定日期', () => {
     assert.deepEqual(fs.readdirSync(t.notesDir), ['Douyin.md']);
 
     fs.writeFileSync(t.state, '故意不是 JSON');
-    const refreshed = new Date(T10);
-    fs.utimesSync(path.join(t.shadow, postsToday), refreshed, refreshed);
+    assert.match(fs.readFileSync(t.dashboard, 'utf8'), /"syncedAt":"2026-11-25 09:56"/);
+    assert.ok(fs.statSync(t.dashboard).mtimeMs > Math.max(...inputTimes));
     t.clearCalls();
     const repeat = t.cli('run', args);
     assert.equal(repeat.code, 0, repeat.stderr);
     assert.match(frame(repeat.stdout).resultText, /抖音：插入 0 条、已有跳过 1 条/);
     assert.match(frame(repeat.stdout).resultText, /飞书抓取记录追加 0 条/);
+    assert.doesNotMatch(frame(repeat.stdout).resultText, /改用.*mtime/);
+    assert.deepEqual([postsFile, accountsFile].map((file) => fs.statSync(file).mtimeMs), inputTimes);
     assert.deepEqual(closerCalls(t)[0].posts, call.posts);
     assert.equal(fs.readFileSync(t.note, 'utf8'), after);
     assert.equal(fs.readFileSync(t.state, 'utf8'), '故意不是 JSON');
@@ -754,7 +761,22 @@ describe('补指定日期', () => {
     assert.deepEqual(fs.readFileSync(t.note), original);
   });
 
-  test('今天的 posts 旧于看板，即使 accounts 更新也在写笔记前停止', () => {
+  test('当天影子文件早于看板 syncedAt，写笔记前停止', () => {
+    const t = historySetup();
+    const original = fs.readFileSync(t.note);
+    const dashboard = "window.DASH = {meta: {syncedAt: '2026-11-25 09:56'}};";
+    fs.writeFileSync(t.dashboard, dashboard);
+    const olderMtime = new Date(later(T10, -10));
+    fs.utimesSync(t.dashboard, olderMtime, olderMtime);
+    const r = t.cli('run', args);
+    assert.equal(r.code, 1);
+    assert.match(frame(r.stdout).resultText, /比看板 syncedAt 2026-11-25 09:56 旧.*先跑今天的 run/);
+    assert.deepEqual(t.calls(), []);
+    assert.deepEqual(fs.readFileSync(t.note), original);
+    assert.equal(fs.readFileSync(t.dashboard, 'utf8'), dashboard);
+  });
+
+  test('缺少 syncedAt 时回退到 mtime 并在摘要说明', () => {
     const t = historySetup();
     const original = fs.readFileSync(t.note);
     fs.writeFileSync(t.dashboard, '原有看板');
@@ -762,10 +784,16 @@ describe('补指定日期', () => {
     fs.utimesSync(path.join(t.shadow, accountsToday), new Date(T10), new Date(T10));
     const r = t.cli('run', args);
     assert.equal(r.code, 1);
+    assert.match(frame(r.stdout).resultText, /未读到 syncedAt.*mtime/);
     assert.match(frame(r.stdout).resultText, /posts.*比当前看板 data.js 旧.*先跑今天的 run/);
     assert.deepEqual(t.calls(), []);
     assert.deepEqual(fs.readFileSync(t.note), original);
     assert.equal(fs.readFileSync(t.dashboard, 'utf8'), '原有看板');
+    const olderMtime = new Date(later(T10, -6));
+    fs.utimesSync(t.dashboard, olderMtime, olderMtime);
+    const allowed = t.cli('run', args);
+    assert.equal(allowed.code, 0, allowed.stderr);
+    assert.match(frame(allowed.stdout).resultText, /未读到 syncedAt.*mtime/);
   });
 
   test('读回识别整个 frontmatter 变动、正文多写一行及漏写历史行', () => {

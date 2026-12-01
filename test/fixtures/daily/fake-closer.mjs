@@ -122,7 +122,15 @@ function finish() {
   let dashboard = {};
   if (c.dashboard === 'fail') errors.push('工作台刷新: 假的看板出错');
   else if (c.dashboard === 'skipped') dashboard = { refresh: { skipped: '没有工作台工程' } };
-  else { fs.writeFileSync(dash, `window.DATA = ${JSON.stringify([...new Set(dashPosts.map((p) => p.platform))].sort())};\n`); fs.utimesSync(dash, now, now); }
+  else {
+    const platforms = [...new Set(dashPosts.map((p) => p.platform))].sort();
+    if (history) {
+      const newest = Math.max(...['--dashboard-posts', '--accounts'].map((flag) => fs.statSync(opt(flag)).mtimeMs));
+      const syncedAt = new Date(newest + 8 * 3600_000).toISOString().slice(0, 16).replace('T', ' ');
+      fs.writeFileSync(dash, `window.DASH = ${JSON.stringify({ meta: { syncedAt }, platforms })};\n`);
+    } else fs.writeFileSync(dash, `window.DATA = ${JSON.stringify(platforms)};\n`);
+    fs.utimesSync(dash, now, now);
+  }
 
   if (c.extraError) errors.push(c.extraError);   // 说不清是哪一步的错
   const status = errors.length ? 4 : 0;

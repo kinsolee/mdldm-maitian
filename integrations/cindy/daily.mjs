@@ -417,14 +417,37 @@ const excludedLines = (excluded) => excluded.map(({ platformCode, result, reason
   `${LABEL[platformCode]}：${reason}${platformCode === 'Channels' && result === 'out' ? '，当天未登录，没有数据' : ''}`
 ));
 
-function historyDashboard(cfg) {
+const taipeiMinute = (ms) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 16).replace('T', ' ');
+
+function dashboardSyncedAt(file) {
+  let prefix;
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const bytes = Buffer.alloc(4096);
+      prefix = bytes.toString('utf8', 0, fs.readSync(fd, bytes, 0, bytes.length, 0));
+    } finally { fs.closeSync(fd); }
+  } catch { return null; }
+  const syncedAt = /\bwindow\s*\.\s*DASH\s*=\s*\{[\s\S]*?(?:"meta"|'meta'|\bmeta)\s*:\s*\{[^{}]*?(?:"syncedAt"|'syncedAt'|\bsyncedAt)\s*:\s*(["'])(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\1/.exec(prefix)?.[2];
+  if (!syncedAt) return null;
+  const at = Date.parse(`${syncedAt.replace(' ', 'T')}:00+08:00`);
+  return Number.isFinite(at) && taipeiMinute(at) === syncedAt ? syncedAt : null;
+}
+
+function historyDashboard(cfg, summary) {
   const date = dateCn(cfg.now).replaceAll('-', '');
   const postsFile = path.join(cfg.shadow, `posts-${date}.json`);
   const accountsFile = path.join(cfg.shadow, `accounts-${date}.json`);
   const exported = readExport(postsFile, accountsFile);
   if (exported.missing || exported.problem) throw new Error(`今天的看板影子导出不可用（${exported.problem ?? '缺同日 posts 或 accounts 文件'}），请先跑今天的 run`);
-  const dash = mtime(cfg.dashboard);
-  if (dash != null && exported.postsAt < dash) throw new Error('今天的 posts 影子导出比当前看板 data.js 旧，请先跑今天的 run');
+  const syncedAt = dashboardSyncedAt(cfg.dashboard);
+  if (syncedAt) {
+    if (taipeiMinute(exported.newest) < syncedAt) throw new Error(`今天的影子导出比看板 syncedAt ${syncedAt} 旧，请先跑今天的 run`);
+  } else {
+    summary.push('看板 data.js 未读到 syncedAt，改用 posts 与 data.js 的 mtime 判断新旧');
+    const dash = mtime(cfg.dashboard);
+    if (dash != null && exported.postsAt < dash) throw new Error('今天的 posts 影子导出比当前看板 data.js 旧，请先跑今天的 run');
+  }
   return { postsFile, accountsFile, exported };
 }
 
@@ -493,8 +516,7 @@ async function runHistory(cfg, date, window) {
   const ex = readHistoryDb(cfg, (db) => exportPosts(db, { window, out, date: compact }));
   const summary = [`补历史 ${date}`, ...excludedLines(ex.excluded), '补历史不抓公众号（后台只给当下的累计阅读）'];
   if (!ex.file) return { ok: false, text: [...summary, ex.message, ...(ex.problems ?? [])].join('\n') };
-  const asOf = new Date(Math.max(...ex.exported.map((r) => Date.parse(r.finishedAt))) + 8 * 3600_000)
-    .toISOString().slice(0, 16).replace('T', ' ');
+  const asOf = taipeiMinute(Math.max(...ex.exported.map((r) => Date.parse(r.finishedAt))));
   summary.push(`as-of ${asOf}`, ...ex.exported.map((r) => `${LABEL[r.platformCode]} runId ${r.runId}`));
 
   const before = scanNotes(cfg.vault, { history: true });
@@ -505,7 +527,7 @@ async function runHistory(cfg, date, window) {
     else posts.push(p);
   }
   let dashboard;
-  try { dashboard = historyDashboard(cfg); }
+  try { dashboard = historyDashboard(cfg, summary); }
   catch (e) { return { ok: false, text: [...summary, ...errors, e.message].join('\n') }; }
 
   const subset = path.join(out, `daily-backfill-posts-${compact}.json`);
