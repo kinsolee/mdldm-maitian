@@ -118,9 +118,17 @@ function writeAtomic(file, list) {
   catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
 }
 
+function excludeEmptyHistoryRuns(runs, excluded) {
+  return runs.filter((run) => {
+    if (run.count > 0) return true;
+    excluded.push({ ...run, reason: `选中的采集 ${run.runId} 没有作品快照（0 条）` });
+    return false;
+  });
+}
+
 /**
  * 共用：取各平台最近一次 ok 的采集 → build(run) 出记录 → 校验 → 写文件。
- * 退出码：0 四个平台都导出；3 有平台没导出（太旧或没成功过）；1 一个都没有、或校验不合格（这两种都不写文件）。
+ * 退出码：0 四个平台都导出；3 有平台没导出；1 一个都没有、或校验不合格（这两种都不写文件）。
  */
 function exportKind(db, kind, build, check, { out, date, maxAgeHours = DEFAULT_MAX_AGE_HOURS, now = Date.now, minDays, window } = {}) {
   if (date != null && !/^\d{8}$/.test(date)) throw new Error(`--date 要写成 YYYYMMDD：${date}`);
@@ -133,8 +141,9 @@ function exportKind(db, kind, build, check, { out, date, maxAgeHours = DEFAULT_M
     list.push(...records);
     exported.push({ platformCode: run.platformCode, uid: run.uid, runId: run.runId, finishedAt: run.finishedAt, count: records.length });
   }
-  const base = { kind, file: null, exported, excluded };
-  if (!runs.length) return { ...base, exitCode: 1, message: `没有可导出的平台，没写 ${file}（写空文件会把下游看板清空）` };
+  const selected = window ? excludeEmptyHistoryRuns(exported, excluded) : exported;
+  const base = { kind, file: null, exported: selected, excluded };
+  if (!selected.length) return { ...base, exitCode: 1, message: `没有可导出的平台，没写 ${file}（写空文件会把下游看板清空）` };
   const problems = check(list);
   if (problems.length) return { ...base, problems, exitCode: 1, message: `${problems.length} 处不合格，整份没写 ${file}` };
   writeAtomic(file, list);
@@ -156,7 +165,8 @@ export function pickRuns(db, { window, minDays = POSTS_MIN_DAYS }) {
   const { runs, excluded } = latestRuns(db, { window, minDays });
   if (!runs.length) return { runs, excluded };
   const q = db.prepare('SELECT COUNT(*) AS count FROM work_snapshots WHERE runId = ? AND platformCode = ? AND uid = ?');
-  return { runs: runs.map((r) => ({ ...r, count: q.get(r.runId, r.platformCode, r.uid).count })), excluded };
+  const counted = runs.map((r) => ({ ...r, count: q.get(r.runId, r.platformCode, r.uid).count }));
+  return { runs: window ? excludeEmptyHistoryRuns(counted, excluded) : counted, excluded };
 }
 
 export function exportAccounts(db, opts = {}) {

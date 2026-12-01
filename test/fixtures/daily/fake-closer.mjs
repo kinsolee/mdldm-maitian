@@ -24,46 +24,51 @@ fs.appendFileSync(process.env.DAILY_FAKE_LOG, `${JSON.stringify({ cmd: 'closer',
 
 fs.mkdirSync(dir, { recursive: true });
 const readNote = (file) => {
-  const m = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(fs.readFileSync(path.join(dir, file), 'utf8'));
-  return { fm: Object.fromEntries(m[1].split('\n').map((l) => /^(\w+): (.*)$/.exec(l)).filter(Boolean).map((x) => [x[1], x[2]])), body: m[2] };
+  const m = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/.exec(fs.readFileSync(path.join(dir, file), 'utf8'));
+  return { fm: Object.fromEntries(m[1].split(/\r?\n/).map((l) => /^(\w+): (.*)$/.exec(l)).filter(Boolean).map((x) => [x[1], x[2]])), body: m[2] };
 };
 const writeNote = (file, fm, body = '') => fs.writeFileSync(path.join(dir, file), `---\n${Object.entries(fm).map(([k, v]) => `${k}: ${v}`).join('\n')}\n---\n${body}`);
 const notes = () => fs.readdirSync(dir).filter((f) => f.endsWith('.md'));
-const history = has('--history-only') ? { inserted: [], skipped_existing: [], no_note: [] } : null;
+const history = has('--history-only') ? { inserted: [], skipped_existing: [], no_note: [], conflicts: [] } : null;
 
 function historyTable(raw) {
-  const lines = raw.split('\n');
+  const newline = raw.includes('\r\n') ? '\r\n' : '\n';
+  const lines = raw.split(newline);
   const heading = lines.findIndex((l) => l === '## 抓取记录');
   if (heading < 0) {
     if (lines.at(-1) === '') lines.pop();
-    lines.push('', '## 抓取记录', '', '| 抓取时间 |', '| --- |', '');
-    return { lines, start: lines.length - 1, end: lines.length - 1 };
+    if (lines.at(-1).trim() !== '---' && lines.at(-1).trim()) lines.push('');
+    lines.push('## 抓取记录', '', '| 抓取时间 | 播放/阅读 | 点赞 | 评论 | 转发 | 收藏 | 涨粉 | 其他 |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- |', '');
+    return { lines, start: lines.length - 1, end: lines.length - 1, newline };
   }
   let start = heading + 1;
   while (lines[start] === '') start++;
   start += 2;
   let end = start;
   while (lines[end]?.startsWith('|')) end++;
-  return { lines, start, end };
+  return { lines, start, end, newline };
 }
 
 function addHistory(p) {
   const asOf = opt('--as-of');
-  const row = { post_id: p.postId, platform: p.platform };
+  const row = { post_id: String(p.postId), platform: CN[p.platform], platform_code: p.platform };
   const matches = notes().filter((f) => readNote(f).fm.post_id === p.postId).map((f) => path.join(dir, f));
   if (!matches.length) { history.no_note.push(row); return; }
   const tables = matches.map((file) => ({ file, ...historyTable(fs.readFileSync(file, 'utf8')) }));
   const existing = tables.find(({ lines, start, end }) => lines.slice(start, end).some((l) => l.startsWith(`| ${asOf.slice(0, 10)}`)));
-  if (existing) { history.skipped_existing.push({ ...row, file: existing.file }); return; }
-  const { file, lines, start, end } = tables[0];
+  if (existing) { history.skipped_existing.push({ ...row, file: path.relative(vault, existing.file) }); return; }
+  const { file, lines, start, end, newline } = tables[0];
   const later = lines.slice(start, end).findIndex((l) => l.slice(2, 18) > asOf);
   lines.splice(later < 0 ? end : start + later, 0, `| ${asOf} |`);
   if (c.historyChangesFetchedAt) {
     const index = lines.findIndex((l) => l.startsWith('fetched_at:'));
     if (index >= 0) lines[index] = `fetched_at: "${asOf}"`;
   }
-  if (!c.historyMissingRow) fs.writeFileSync(file, lines.join('\n'));
-  history.inserted.push({ ...row, file });
+  if (c.historyChangesFrontmatter) lines.splice(1, 0, 'extra: changed');
+  if (c.historyAddsExtraRow) lines.splice(start, 0, '| 2026-11-22 10:00 |');
+  if (!c.historyMissingRow) fs.writeFileSync(file, lines.join(newline));
+  history.inserted.push({ ...row, file: path.relative(vault, file) });
 }
 
 if (c.backfill === 'fail') { console.log(JSON.stringify({ ok: false, step: 'backfill', errors: ['backfill.py 失败: 假的'] })); process.exit(3); }
@@ -122,6 +127,10 @@ function finish() {
   if (c.extraError) errors.push(c.extraError);   // 说不清是哪一步的错
   const status = errors.length ? 4 : 0;
   if (c.garbage) { console.log('Traceback (most recent call last): 不是 JSON'); process.exit(4); }
-  console.log(JSON.stringify({ ok: status === 0, exit_code: status, backfill: { created: [], updated_count: history ? 0 : posts.length, ...(history && { history }) }, channels_daily: channels, mp, feishu, dashboard, errors }, null, 1));
+  const backfill = history
+    ? { mode: 'history', as_of: opt('--as-of'), fetched_at: opt('--as-of'), created: [], updated: [],
+        history: c.historyResult ?? history, card_writeback: { skipped: [{ reason: '补历史行不回写选题卡' }], errors: [] } }
+    : { created: [], updated_count: posts.length };
+  console.log(JSON.stringify({ ok: status === 0, exit_code: status, backfill, channels_daily: channels, mp, feishu, dashboard, errors }, null, 1));
   process.exit(status);
 }

@@ -643,7 +643,12 @@ describe('补指定日期', () => {
       assert.equal(r.code, 1);
       assert.match(r.stderr, /只适用于 run 和 plan/);
     }
-    assert.equal(t.cli('plan', ['--date', '2026-11-25']).code, 1);
+    for (const invalid of [['--date', '2026-11-25'], ['--date', '2026-02-30'], ['--date']]) {
+      const plan = t.cli('plan', invalid);
+      assert.equal(plan.code, 1);
+      assert.equal(plan.stdout, '');
+      assert.match(plan.stderr.trim(), /^用法：plan --date YYYY-MM-DD（[^\n]+）$/);
+    }
     assert.deepEqual(t.calls(), []);
     assert.equal(fs.existsSync(path.dirname(t.state)), false);
   });
@@ -666,6 +671,8 @@ describe('补指定日期', () => {
     assert.match(text, /视频号.*当天未登录，没有数据/);
     assert.match(text, /抖音：插入 1 条、已有跳过 0 条、没有笔记 0 条/);
     assert.match(text, /小红书：插入 0 条、已有跳过 0 条、没有笔记 1 条/);
+    assert.match(text, /as-of 2026-11-24 22:00/);
+    assert.match(text, /抖音 runId v2/);
     assert.match(text, /飞书抓取记录追加 1 条/);
     assert.match(text, /看板 mtime：/);
     assert.deepEqual(collectCalls(t), []);
@@ -684,6 +691,8 @@ describe('补指定日期', () => {
     assert.deepEqual(fs.readdirSync(t.notesDir), ['Douyin.md']);
 
     fs.writeFileSync(t.state, '故意不是 JSON');
+    const refreshed = new Date(T10);
+    fs.utimesSync(path.join(t.shadow, postsToday), refreshed, refreshed);
     t.clearCalls();
     const repeat = t.cli('run', args);
     assert.equal(repeat.code, 0, repeat.stderr);
@@ -694,14 +703,15 @@ describe('补指定日期', () => {
     assert.equal(fs.readFileSync(t.state, 'utf8'), '故意不是 JSON');
   });
 
-  test('共用活锁，跳过而且保留别人的锁', () => {
+  test('补历史撞活锁退出 1 并保留别人的锁，普通 run 仍退出 0', () => {
     const t = historySetup();
     const lock = JSON.stringify({ pid: process.pid, token: 'live', at: Date.now() });
     fs.mkdirSync(path.dirname(t.state));
     fs.writeFileSync(`${t.state}.lock`, lock);
     const r = t.cli('run', args);
-    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.code, 1, r.stderr);
     assert.match(frame(r.stdout).resultText, /另一轮还在跑/);
+    assert.equal(t.cli('run').code, 0);
     assert.equal(fs.readFileSync(`${t.state}.lock`, 'utf8'), lock);
     assert.deepEqual(t.calls(), []);
   });
@@ -719,21 +729,95 @@ describe('补指定日期', () => {
     }
   });
 
-  test('同 ID 跨平台冲突被过滤并报告', () => {
+  test('CRLF 笔记的跨平台同 ID 冲突被过滤并保持原字节', () => {
     const t = historySetup();
     t.writeNote('冲突.md', { type: '平台数据', platform: '抖音', post_id: 'Bili-v2' });
+    const file = path.join(t.notesDir, '冲突.md');
+    const original = fs.readFileSync(file, 'utf8').replaceAll('\n', '\r\n');
+    fs.writeFileSync(file, original);
     const r = t.cli('run', args);
     assert.equal(r.code, 1);
     assert.match(frame(r.stdout).resultText, /Bili-v2.*同 ID/);
     assert.deepEqual(closerCalls(t)[0].posts, ['Douyin-v2', 'XiaoHongShu-v2']);
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+    assert.doesNotMatch(frame(r.stdout).resultText, /历史回填计数不符/);
   });
 
-  test('读回识别最新抓取时间变动和漏写目标日期的行', () => {
-    for (const [fault, expectation] of [['historyChangesFetchedAt', /fetched_at.*变动/], ['historyMissingRow', /缺少 2026-11-24 抓取记录/]]) {
+  test('影子文件晚于补录日但非台北今天，写笔记前停止', () => {
+    const t = historySetup();
+    t.now = later(T10, 1440);
+    const original = fs.readFileSync(t.note);
+    const r = t.cli('run', args);
+    assert.equal(r.code, 1);
+    assert.match(frame(r.stdout).resultText, /今天的看板影子导出不可用.*先跑今天的 run/);
+    assert.deepEqual(t.calls(), []);
+    assert.deepEqual(fs.readFileSync(t.note), original);
+  });
+
+  test('今天的 posts 旧于看板，即使 accounts 更新也在写笔记前停止', () => {
+    const t = historySetup();
+    const original = fs.readFileSync(t.note);
+    fs.writeFileSync(t.dashboard, '原有看板');
+    fs.utimesSync(t.dashboard, new Date(later(T10, -1)), new Date(later(T10, -1)));
+    fs.utimesSync(path.join(t.shadow, accountsToday), new Date(T10), new Date(T10));
+    const r = t.cli('run', args);
+    assert.equal(r.code, 1);
+    assert.match(frame(r.stdout).resultText, /posts.*比当前看板 data.js 旧.*先跑今天的 run/);
+    assert.deepEqual(t.calls(), []);
+    assert.deepEqual(fs.readFileSync(t.note), original);
+    assert.equal(fs.readFileSync(t.dashboard, 'utf8'), '原有看板');
+  });
+
+  test('读回识别整个 frontmatter 变动、正文多写一行及漏写历史行', () => {
+    for (const [fault, expectation] of [
+      ['historyChangesFetchedAt', /frontmatter 变动/],
+      ['historyChangesFrontmatter', /frontmatter 变动/],
+      ['historyAddsExtraRow', /正文应只新增一行/],
+      ['historyMissingRow', /缺少 2026-11-24 抓取记录/],
+    ]) {
       const t = historySetup({ [fault]: true });
       const r = t.cli('run', args);
       assert.equal(r.code, 1);
       assert.match(frame(r.stdout).resultText, expectation);
+    }
+  });
+
+  test('读回接受无抓取表的 CRLF 旧笔记补标准表头和一行', () => {
+    const t = historySetup();
+    const prefix = fs.readFileSync(t.note, 'utf8').split('## 抓取记录')[0].replaceAll('\n', '\r\n');
+    const original = prefix + '原文\r\n';
+    fs.writeFileSync(t.note, original);
+    const r = t.cli('run', args);
+    assert.equal(r.code, 0, r.stderr);
+    const after = fs.readFileSync(t.note, 'utf8');
+    assert.ok(after.startsWith(original + '\r\n## 抓取记录\r\n'));
+    assert.match(after, /\| 2026-11-24 22:00 \|\r\n$/);
+  });
+
+  test('按 staging JSON 的 platform_code 汇总，逐平台校验传入数', () => {
+    // staging/backfill.py 的历史返回结构。platform 是中文标签，file 相对 vault。
+    const sample = {
+      inserted: [{ post_id: 'Douyin-v2', platform: '抖音', platform_code: 'Douyin', file: '10.个人IP/数据/平台数据/2026年/Douyin.md' }],
+      skipped_existing: [],
+      no_note: [
+        { post_id: 'XiaoHongShu-v2', platform: '小红书', platform_code: 'XiaoHongShu' },
+        { post_id: 'Bili-v2', platform: '哔哩哔哩', platform_code: 'Bili' },
+      ],
+      conflicts: [],
+    };
+    for (const [historyResult, code] of [
+      [sample, 0],
+      [{ ...sample, no_note: [sample.no_note[0], sample.no_note[0]] }, 1],
+    ]) {
+      const t = historySetup({ historyResult });
+      const r = t.cli('run', args);
+      assert.equal(r.code, code, r.stderr);
+      const text = frame(r.stdout).resultText;
+      assert.match(text, /抖音：插入 1 条/);
+      if (code) {
+        assert.match(text, /小红书历史回填计数不符：返回 2 条，传入 1 条/);
+        assert.match(text, /B站历史回填计数不符：返回 0 条，传入 1 条/);
+      } else assert.match(text, /B站：插入 0 条、已有跳过 0 条、没有笔记 1 条/);
     }
   });
 
@@ -768,5 +852,27 @@ describe('补指定日期', () => {
     assert.equal(r.code, 1);
     assert.match(frame(r.stdout).resultText, /没有可导出的平台/);
     assert.deepEqual(t.calls(), []);
+  });
+
+  test('零条快照排除最新采集，as-of 只取有作品的平台，全空不收口', () => {
+    const t = historySetup();
+    const emptyAt = '2026-11-24T14:30:00.000Z';
+    t.db.prepare("INSERT INTO collect_runs (runId, platformCode, uid, startedAt, finishedAt, result, days) VALUES ('empty', 'Bili', 'u', ?, ?, 'ok', 30)").run(emptyAt, emptyAt);
+    const plan = JSON.parse(t.cli('plan', [...args, '--json']).stdout);
+    assert.deepEqual(plan.runs.map((r) => r.platformCode), ['Douyin', 'XiaoHongShu']);
+    assert.match(plan.excluded.find((r) => r.platformCode === 'Bili').reason, /empty.*0 条/);
+    const r = t.cli('run', args);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(frame(r.stdout).resultText, /B站.*empty.*0 条/);
+    assert.match(frame(r.stdout).resultText, /as-of 2026-11-24 22:00/);
+    assert.deepEqual(closerCalls(t)[0].posts, ['Douyin-v2', 'XiaoHongShu-v2']);
+
+    const allEmpty = historySetup();
+    allEmpty.db.exec("DELETE FROM work_snapshots WHERE runId = 'v2'");
+    const stopped = allEmpty.cli('run', args);
+    assert.equal(stopped.code, 1);
+    assert.match(frame(stopped.stdout).resultText, /没有可导出的平台/);
+    assert.deepEqual(allEmpty.calls(), []);
+    assert.equal(fs.existsSync(path.join(path.dirname(allEmpty.state), 'backfill')), false);
   });
 });
