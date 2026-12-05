@@ -6,13 +6,14 @@ const path = require('node:path');
 
 const target = 'bot_1796470231848_1jq943';
 const action = 'notify';
+const idHash = id => createHash('sha256').update(id).digest('hex');
 function afterCutover(text, cutoff, now) {
   if (typeof text !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,3})?(Z|[+-]\d\d:\d\d)$/.test(text)) return false;
   const value = Date.parse(text);
   return cutoff < value && value <= now;
 }
 
-function operate(directory, method, params, now = Date.now()) {
+function operate(directory, method, params, clock = Date.now) {
   const config = JSON.parse(fs.readFileSync(path.join(directory, 'sources.json'), 'utf8'));
   if (!path.isAbsolute(config.inbox) || !path.isAbsolute(config.ops)) throw Error('absolute input paths required');
   const ledger = path.join(directory, 'outbox.sqlite');
@@ -29,6 +30,7 @@ function operate(directory, method, params, now = Date.now()) {
   try {
     state.exec(`PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS epochs(generation TEXT PRIMARY KEY, cutoff INTEGER, cursor INTEGER);
+      CREATE TABLE IF NOT EXISTS excluded_events(id_hash TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS outbox(requestKey TEXT PRIMARY KEY, eventId TEXT, target TEXT, action TEXT,
         status TEXT NOT NULL, task TEXT, UNIQUE(target,eventId,action));`);
     let result;
@@ -43,19 +45,28 @@ function operate(directory, method, params, now = Date.now()) {
       if (typeof generation !== 'string' || !generation.length) throw Error('missing activation');
       const epoch = state.prepare('SELECT * FROM epochs ORDER BY rowid DESC LIMIT 1').get();
       if (!epoch || generation !== epoch.generation) {
+        inbox.exec('BEGIN');
         const {cursor} = inbox.prepare('SELECT COALESCE(MAX(rowid),0) cursor FROM events').get();
-        state.prepare('INSERT INTO epochs VALUES(?,?,?)').run(generation, now, cursor);
+        const cutoff = clock();
+        const exclude = state.prepare('INSERT OR IGNORE INTO excluded_events VALUES(?)');
+        for (const {id} of inbox.prepare('SELECT id FROM events').iterate()) exclude.run(idHash(id));
+        inbox.exec('COMMIT');
+        state.prepare('INSERT INTO epochs VALUES(?,?,?)').run(generation, cutoff, cursor);
         result = {status:'baseline'};
       } else if (state.prepare("SELECT 1 FROM outbox WHERE status='unknown' LIMIT 1").get()) {
         result = {status:'unknown'};
       } else {
         result = {status:'idle'};
         const rows = inbox.prepare('SELECT rowid,id,type,platform,source,createdAt,receivedAt FROM events WHERE rowid>? ORDER BY rowid LIMIT 100').all(epoch.cursor);
+        // All visible inbox arrivals precede this observation, including pushes during lock acquisition.
+        const now = clock();
+        const excluded = state.prepare('SELECT 1 FROM excluded_events WHERE id_hash=?');
         const lookup = ops.prepare('SELECT type,platformCode,occurredAt FROM events WHERE id=?');
         const advance = state.prepare('UPDATE epochs SET cursor=? WHERE generation=?');
         for (const row of rows) {
           advance.run(row.rowid, generation);
           if (row.source !== 'push' || !['comment.created','dm.received'].includes(row.type)) continue;
+          if (excluded.get(idHash(row.id))) continue;
           const original = lookup.get(row.id);
           if (original?.type !== row.type || original.platformCode !== row.platform ||
               ![row.createdAt,row.receivedAt,original.occurredAt].every(t => afterCutover(t, epoch.cutoff, now))) continue;

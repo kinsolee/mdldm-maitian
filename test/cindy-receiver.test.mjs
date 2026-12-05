@@ -535,7 +535,8 @@ describe('第 1 轮评审修复', () => {
     for (const f of ['评论私信回复记录.md', '评论私信待确认.md', '评论私信回复话术.md', '对照.md']) {
       assert.throws(() => readPaths({ CINDY_LEDGER_FILE: path.join('/tmp', f) }), /CINDY_LEDGER_FILE/);
     }
-    assert.equal(readPaths({ CINDY_LEDGER_FILE: '/tmp/x/对照.jsonl' }).ledger, '/tmp/x/对照.jsonl');
+    const { ledger } = paths();
+    assert.equal(readPaths({ CINDY_LEDGER_FILE: ledger }).ledger, ledger);
   });
 
   test('对照报告：Cindy 单边分类、OpenBot 分类未知、OpenBot 文件缺失都列出来', () => {
