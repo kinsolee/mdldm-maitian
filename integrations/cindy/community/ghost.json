@@ -7,7 +7,6 @@
   "minCindyVersion": "0.1.160",
   "entry": "main.js",
   "launch": "resident",
-  "tools": [],
   "agent": {"tasks": true, "targets": true},
   "node": {"entry": "node/worker.cjs", "protocol": "json-rpc-stdio"}
 }
