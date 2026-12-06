@@ -1,11 +1,12 @@
-// Release staging substitutes the activation identifier, canonical session and fixed cutover.
+// Release staging substitutes the activation identifier and fixed cutover.
 // The source package is inert, including when accidentally installed.
 const activation = null;
-const session = null;
 const cutover = null;
-const target = Object.freeze({kind: 'bot', id: 'bot_1796470231848_1jq943'});
-const version = '0.1.2';
-const hostTimeouts = Object.freeze({resolve: 15000, send: 30000, ledger: 15000, report: 5000});
+const eventType = 'maitian.interaction';
+const maxEventIdLength = 256;
+const maxLookupIdLength = 200;
+const version = '0.2.0';
+const hostTimeouts = Object.freeze({routine: 5000, publish: 30000, ledger: 15000, report: 5000});
 const normalDelay = 5000;
 const maxDelay = 300000;
 const ledgerStops = new Set(['LEDGER_INVALID', 'CUTOVER_INVALID', 'CUTOVER_MISMATCH', 'GENERATION_REUSED']);
@@ -31,35 +32,13 @@ async function withTimeout(operation, timeoutMs, code, phase) {
   }
 }
 
-function targetFailure(error, phase, fallback) {
-  if (error?.code === 'PERMISSION_DENIED' || error?.code === 'PERMISSION_REVOKED') {
-    return new ConsumerError('PERMISSION_DENIED', phase, true);
-  }
-  // Cindy 0.1.160 only forwards code. Retain retryable for later targets bridges.
-  if (error?.retryable === false) return new ConsumerError('TARGET_REQUEST_REJECTED', phase, true);
-  return new ConsumerError(fallback, phase);
-}
-
-async function consume(host, generation, task, switchedAt, {
-  timeouts = hostTimeouts, progress = () => {},
+async function consume(host, generation, switchedAt, {
+  timeouts = hostTimeouts, progress = () => {}, delivery = {}, pendingOnly = false,
 } = {}) {
-  if (!generation || !task || !switchedAt) return 'disabled';
-  if (typeof host?.targets?.resolve !== 'function' || typeof host.targets.send !== 'function' ||
-      typeof host?.node?.request !== 'function') {
+  if (!generation || !switchedAt) return 'disabled';
+  if (typeof host?.send !== 'function' || typeof host?.node?.request !== 'function') {
     throw new ConsumerError('MISSING_CAPABILITY', 'startup');
   }
-  let owner;
-  try {
-    owner = await withTimeout(() => host.targets.resolve({session: task}),
-      timeouts.resolve, 'RESOLVE_TIMEOUT', 'resolve');
-  } catch (error) {
-    if (error instanceof ConsumerError) throw error;
-    throw targetFailure(error, 'resolve', 'RESOLVE_FAILED');
-  }
-  if (owner?.kind !== target.kind || owner.id !== target.id) {
-    throw new ConsumerError('OWNER_MISMATCH', 'resolve', true);
-  }
-  await progress({code: 'RESOLVED'});
   const rpc = async (method, params) => {
     let response;
     try {
@@ -80,53 +59,122 @@ async function consume(host, generation, task, switchedAt, {
     if (!response.result) throw new ConsumerError('LEDGER_UNAVAILABLE', method);
     return response.result;
   };
-  const claim = await rpc('claim', {generation, cutover: switchedAt});
+  const recordOutcome = async (outcome = delivery.pending) => {
+    // Keep a known outcome across ledger timeouts instead of publishing it again.
+    delivery.pending = outcome;
+    const {requestKey, eventId, status, code} = outcome;
+    const settled = status === 'accepted'
+      ? await rpc('accept', {requestKey, eventId})
+      : await rpc('finish', {requestKey, eventId, status});
+    delivery.pending = undefined;
+    if (settled.upgraded) await progress({code: 'OUTCOME_UPGRADED'});
+    if (settled.status === status) await progress({code});
+    return settled.status;
+  };
+  if (delivery.pending) return recordOutcome();
+
+  const claim = await rpc(pendingOnly ? 'pending' : 'claim', {generation, cutover: switchedAt});
+  if (pendingOnly && !claim.requestKey) return claim.status;
   const status = claim.requestKey ? 'selected' : claim.status;
   if (status === 'baseline' || status === 'idle' || status === 'selected') {
     await progress({code: 'CLAIMED', status});
   }
   if (!claim.requestKey) return claim.status;
+  const {id, type, platform, occurredAt, receivedAt, subjectId, conversationId} = claim.event;
+  const reservation = {requestKey: claim.requestKey, eventId: id};
+  if (id.length > maxEventIdLength) {
+    return recordOutcome({...reservation, status: 'unpublishable', code: 'EVENT_ID_TOO_LONG'});
+  }
+  const tooLong = value => typeof value === 'string' && value.length > maxLookupIdLength;
+  const lookupId = value => typeof value === 'string' && !tooLong(value) ? value : '';
+  if (tooLong(subjectId) || tooLong(conversationId)) await progress({code: 'LOOKUP_ID_TOO_LONG'});
+  const event = {
+    id, type: eventType, occurredAt: Date.parse(occurredAt || receivedAt),
+    subject: `${platform} ${type === 'comment.created' ? '新评论' : '新私信'}`.slice(0, 200),
+    data: {
+      eventId: id, eventType: type, platform, occurredAt: occurredAt ?? '', receivedAt,
+      subjectId: lookupId(subjectId), conversationId: lookupId(conversationId)
+    }
+  };
   let receipt;
   try {
-    receipt = await withTimeout(() => host.targets.send({
-      target, delivery: 'queue', requestKey: claim.requestKey,
-      text: '麦田社群内部事件通知，仅记录元数据。禁止对外操作。\n' + JSON.stringify(claim.event)
-    }), timeouts.send, 'SEND_TIMEOUT', 'send');
+    receipt = await withTimeout(() => host.send({type: 'routine-request', action: 'publish', event}),
+      timeouts.publish, 'PUBLISH_TIMEOUT', 'publish');
   } catch (error) {
     if (error instanceof ConsumerError) throw error;
-    const code = error?.code;
-    if (code === 'TASK_BUSY' || code === 'DELIVERY_REJECTED') {
-      const permanentlyRejected = code === 'DELIVERY_REJECTED';
-      try {
-        await rpc('release', {requestKey: claim.requestKey, code});
-      } catch (releaseError) {
-        // A rejected delivery must stop even if the reservation was already deleted.
-        if (permanentlyRejected) {
-          const releaseCode = releaseError instanceof ConsumerError ? releaseError.code : 'LEDGER_UNAVAILABLE';
-          throw new ConsumerError(releaseCode, 'release', true);
-        }
-        // After TASK_BUSY, a committed release allows a retry with the same key.
-        // An uncommitted release leaves unknown and the next claim stops the loop.
-        throw releaseError;
-      }
-      if (permanentlyRejected) throw new ConsumerError('TARGET_REQUEST_REJECTED', 'send', true);
-    }
-    // The host can report a permission change after sending. Keep the reservation.
-    throw targetFailure({code}, 'send', 'SEND_FAILED');
+    throw new ConsumerError('PUBLISH_FAILED', 'publish');
   }
-  if (receipt?.accepted !== true || receipt.delivery !== 'queue' || receipt.taskId !== task) {
-    throw new ConsumerError('ACCEPTANCE_UNVERIFIED', 'send', true);
+  if (receipt?.ok !== true || (receipt.accepted !== undefined &&
+      (!Number.isSafeInteger(receipt.accepted) || receipt.accepted < 0))) {
+    throw new ConsumerError('PUBLISH_FAILED', 'publish');
   }
-  await progress({code: 'SENT'});
-  await rpc('accept', {requestKey: claim.requestKey, task});
-  await progress({code: 'ACCEPTED'});
-  return 'accepted';
+  if (receipt.accepted >= 1) {
+    await progress({code: 'PUBLISHED'});
+    return recordOutcome({...reservation, status: 'accepted', code: 'ACCEPTED'});
+  }
+  if (receipt.duplicate === true) {
+    return recordOutcome({...reservation, status: 'duplicate_unconfirmed', code: 'DUPLICATE_UNCONFIRMED'});
+  }
+  if (receipt.accepted === 0) {
+    return recordOutcome({...reservation, status: 'not_accepted', code: 'NOT_ACCEPTED'});
+  }
+  throw new ConsumerError('PUBLISH_FAILED', 'publish');
 }
 
-function startConsumer(getHost, generation, task, switchedAt, schedule = setTimeout, timeouts = hostTimeouts) {
-  if (!generation || !task || !switchedAt) return;
+function startConsumer(getHost, generation, switchedAt, schedule = setTimeout, timeoutOverrides = hostTimeouts,
+  cancelSchedule = clearTimeout) {
+  if (!generation || !switchedAt) return;
+  const timeouts = {...hostTimeouts, ...timeoutOverrides};
   let started = false;
-  let resolved = false;
+  let subscribed = true;
+  let idleWithoutSubscription = false;
+  let routineHost;
+  let attempt = 0;
+  let delay = normalDelay;
+  let scheduled;
+  function scheduleTick(waitMs) {
+    const timer = {};
+    scheduled = timer;
+    timer.handle = schedule(() => {
+      if (scheduled !== timer) return;
+      scheduled = undefined;
+      return tick();
+    }, waitMs);
+  }
+  const delivery = {};
+  const routineRequest = (host, action, params = {}) => withTimeout(
+    () => host.send({type: 'routine-request', action, ...params}),
+    timeouts.routine, action === 'status' ? 'STATUS_TIMEOUT' : 'SUBSCRIPTIONS_TIMEOUT', action).catch(() => undefined);
+  async function initializeRoutines(host) {
+    routineHost = host;
+    subscribed = true;
+    let receivedPush = false;
+    const applySubscriptions = subscriptions => {
+      const wasSubscribed = subscribed;
+      subscribed = subscriptions.some(subscription => !Array.isArray(subscription?.events) ||
+        subscription.events.includes(eventType));
+      if (subscribed && !wasSubscribed) {
+        idleWithoutSubscription = false;
+        delay = normalDelay;
+        attempt = 0;
+        if (scheduled) {
+          cancelSchedule(scheduled.handle);
+          scheduleTick(normalDelay);
+        }
+      }
+    };
+    host.onHostMessage?.(message => {
+      if (routineHost !== host || message?.type !== 'routine-subscriptions' ||
+          !Array.isArray(message.subscriptions)) return;
+      receivedPush = true;
+      applySubscriptions(message.subscriptions);
+    });
+    await routineRequest(host, 'status', {status: 'listening'});
+    const response = await routineRequest(host, 'subscriptions');
+    if (!receivedPush && response?.ok === true && Array.isArray(response.subscriptions)) {
+      applySubscriptions(response.subscriptions);
+    }
+  }
   let previousClaimStatus;
   async function log(host, method, params) {
     try {
@@ -139,8 +187,6 @@ function startConsumer(getHost, generation, task, switchedAt, schedule = setTime
     }
     console.error('[maitian-community]', params.code, params.phase ?? method);
   }
-  let attempt = 0;
-  let delay = normalDelay;
   async function tick() {
     const host = getHost();
     try {
@@ -148,40 +194,54 @@ function startConsumer(getHost, generation, task, switchedAt, schedule = setTime
         started = true;
         await log(host, 'progress', {code: 'STARTED', version});
       }
-      const progress = async params => {
-        if (params.code === 'RESOLVED') {
-          if (resolved) return;
-          resolved = true;
+      if (typeof host?.node?.request === 'function' && typeof host.send === 'function' && routineHost !== host) {
+        await initializeRoutines(host);
+      }
+      if (!subscribed) {
+        if (!idleWithoutSubscription) {
+          idleWithoutSubscription = true;
+          await log(host, 'progress', {code: 'NO_SUBSCRIPTION'});
         }
+        previousClaimStatus = undefined;
+      }
+      const progress = async params => {
         if (params.code === 'CLAIMED') {
           if (params.status === 'idle' && previousClaimStatus === 'idle') return;
           previousClaimStatus = params.status;
         }
         await log(host, 'progress', params);
       };
-      const status = await consume(host, generation, task, switchedAt, {timeouts, progress});
-      if (status === 'unknown') throw new ConsumerError('PREVIOUS_DELIVERY_UNKNOWN', 'claim', true);
+      const pendingOnly = !subscribed;
+      const status = await consume(host, generation, switchedAt, {timeouts, progress, delivery, pendingOnly});
+      if (status === 'stale') throw new ConsumerError('PREVIOUS_DELIVERY_STALE', pendingOnly ? 'pending' : 'claim', true);
       attempt = 0;
+      if (!subscribed) {
+        scheduleTick(delay);
+        delay = Math.min(delay * 2, maxDelay);
+        return;
+      }
       delay = normalDelay;
     } catch (error) {
       const {code, phase, permanent} = error instanceof ConsumerError
         ? error : new ConsumerError('UNEXPECTED_FAILURE', 'tick');
-      resolved = false;
       previousClaimStatus = undefined;
       attempt++;
       await log(host, 'report', {
         code, phase, attempt, nextRetryMs: permanent ? null : delay, permanent
       });
-      if (permanent) return;
-      schedule(tick, delay);
+      if (permanent) {
+        await routineRequest(host, 'status', {status: 'error'});
+        return;
+      }
+      scheduleTick(delay);
       delay = Math.min(delay * 2, maxDelay);
       return;
     }
-    schedule(tick, normalDelay);
+    scheduleTick(normalDelay);
   }
   return tick();
 }
 
-if (activation && session && cutover) {
-  void startConsumer(() => typeof cindy === 'undefined' ? undefined : cindy, activation, session, cutover);
+if (activation && cutover) {
+  void startConsumer(() => typeof cindy === 'undefined' ? undefined : cindy, activation, cutover);
 }

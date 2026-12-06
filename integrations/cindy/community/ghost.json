@@ -2,11 +2,11 @@
   "schemaVersion": 3,
   "id": "maitian-community",
   "name": "麦田社群消费者",
-  "description": "将新互动的元数据交给指定 Cindy 伙伴。",
-  "version": "0.1.2",
+  "description": "向 Cindy 自动化发布麦田新互动事件。",
+  "version": "0.2.0",
   "minCindyVersion": "0.1.160",
   "entry": "main.js",
   "launch": "resident",
-  "agent": {"tasks": true, "targets": true},
+  "routineEvents": {"events": [{"type": "maitian.interaction", "name": "麦田新互动", "fields": ["eventType", "platform"]}]},
   "node": {"entry": "node/worker.cjs", "protocol": "json-rpc-stdio"}
 }
