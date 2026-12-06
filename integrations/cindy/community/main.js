@@ -3,6 +3,7 @@
 const activation = null;
 const cutover = null;
 const eventType = 'maitian.interaction';
+const maxLookupIdLength = 200;
 const version = '0.2.0';
 const hostTimeouts = Object.freeze({routine: 5000, publish: 30000, ledger: 15000, report: 5000});
 const normalDelay = 5000;
@@ -63,11 +64,17 @@ async function consume(host, generation, switchedAt, {
     await progress({code: 'CLAIMED', status});
   }
   if (!claim.requestKey) return claim.status;
-  const {id, type, platform, occurredAt, receivedAt} = claim.event;
+  const {id, type, platform, occurredAt, receivedAt, subjectId, conversationId} = claim.event;
+  const tooLong = value => typeof value === 'string' && value.length > maxLookupIdLength;
+  const lookupId = value => typeof value === 'string' && !tooLong(value) ? value : '';
+  if (tooLong(subjectId) || tooLong(conversationId)) await progress({code: 'LOOKUP_ID_TOO_LONG'});
   const event = {
     id, type: eventType, occurredAt: Date.parse(occurredAt || receivedAt),
     subject: `${platform} ${type === 'comment.created' ? '新评论' : '新私信'}`.slice(0, 200),
-    data: {eventId: id, eventType: type, platform, occurredAt: occurredAt ?? '', receivedAt}
+    data: {
+      eventId: id, eventType: type, platform, occurredAt: occurredAt ?? '', receivedAt,
+      subjectId: lookupId(subjectId), conversationId: lookupId(conversationId)
+    }
   };
   let receipt;
   try {

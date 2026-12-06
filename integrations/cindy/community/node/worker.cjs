@@ -63,7 +63,7 @@ function progress(params) {
     log({code, version});
   } else if (code === 'CLAIMED' && ['baseline', 'idle', 'selected'].includes(status) && fieldCount === 2) {
     log({code, status});
-  } else if (['NO_SUBSCRIPTION', 'PUBLISHED', 'ACCEPTED'].includes(code) && fieldCount === 1) {
+  } else if (['NO_SUBSCRIPTION', 'LOOKUP_ID_TOO_LONG', 'PUBLISHED', 'ACCEPTED'].includes(code) && fieldCount === 1) {
     log({code});
   } else {
     throw new WorkerError('INVALID_REPORT');
@@ -171,13 +171,14 @@ function operate(directory, method, params, clock = Date.now) {
 
 function selected(requestKey, row, original) {
   return {requestKey, event: {id:row.id,type:row.type,platform:row.platform,
-    occurredAt:original.occurredAt,receivedAt:row.receivedAt}};
+    occurredAt:original.occurredAt,receivedAt:row.receivedAt,
+    subjectId:row.subjectId,conversationId:row.conversationId}};
 }
 
 function retryReservation(pending, inbox, ops, now) {
   if (!Number.isSafeInteger(pending.createdAtMs) || pending.createdAtMs > now ||
       pending.createdAtMs < now - reservationMaxAgeMs) return {status:'stale'};
-  const row = inbox.prepare('SELECT id,type,platform,receivedAt FROM events WHERE id=?').get(pending.eventId);
+  const row = inbox.prepare('SELECT id,type,platform,receivedAt,subjectId,conversationId FROM events WHERE id=?').get(pending.eventId);
   const original = ops.prepare('SELECT type,platformCode,occurredAt FROM events WHERE id=?').get(pending.eventId);
   if (!row || !original) throw new WorkerError('SOURCES_UNAVAILABLE');
   return selected(pending.requestKey, row, original);
@@ -186,7 +187,7 @@ function retryReservation(pending, inbox, ops, now) {
 function claimNext(state, inbox, ops, epoch, clock) {
   let skipped = 0;
   let result = {status:'idle'};
-  const rows = inbox.prepare('SELECT rowid,id,type,platform,source,createdAt,receivedAt FROM events WHERE rowid>? ORDER BY rowid LIMIT 100').all(epoch.cursor);
+  const rows = inbox.prepare('SELECT rowid,id,type,platform,source,createdAt,receivedAt,subjectId,conversationId FROM events WHERE rowid>? ORDER BY rowid LIMIT 100').all(epoch.cursor);
   // All visible inbox arrivals precede this observation, including pushes during lock acquisition.
   const now = clock();
   const excluded = state.prepare('SELECT 1 FROM excluded_events WHERE id_hash=?');

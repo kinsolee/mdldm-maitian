@@ -5,7 +5,7 @@
 ## 上线准备
 
 1. 在运行 Cindy Desktop 的电脑核对宿主版本。插件要求 Cindy 0.1.160 或更新版本、支持 `node:sqlite` 的随包 Node worker，以及发布 `maitian.interaction` 的插件事件权限。
-2. 在本机私有目录 `~/.config/maitian-community/`（0700）使用 `sources.json` 配置两个绝对文件路径，例如 `{"inbox":"/path/to/cindy/inbox.db","ops":"/path/to/maitian/ops.db"}`。两者指向同一部署的 Cindy inbox 和麦田事件库。worker 以只读方式打开两库，仅读取事件 ID、类型、平台、来源和时间。独立账本 `outbox.sqlite` 存在这个目录中，记录切换水位和发件状态。保留目录和账本，避免用较早备份覆盖运行状态。
+2. 在本机私有目录 `~/.config/maitian-community/`（0700）使用 `sources.json` 配置两个绝对文件路径，例如 `{"inbox":"/path/to/cindy/inbox.db","ops":"/path/to/maitian/ops.db"}`。两者指向同一部署的 Cindy inbox 和麦田事件库。worker 以只读方式打开两库，仅读取事件 ID、麦田查阅 ID、类型、平台、来源和时间。独立账本 `outbox.sqlite` 存在这个目录中，记录切换水位和发件状态。保留目录和账本，避免用较早备份覆盖运行状态。
 3. 在仓库根目录执行 `node scripts/stage-community-consumer.mjs NEW_DIRECTORY CUTOVER_ISO8601`。第一个参数是尚不存在的输出目录，第二个参数是实际切换时间，须为带时区的 ISO 8601 字符串且不得晚于当前时间，例如 `2026-12-06T14:00:00+08:00`。脚本生成启用标识，只替换暂存副本中 `activation` 和 `cutover` 两行。用 Cindy Forge 打包暂存目录。合并后重装需要另行批准，权限变化会在 Cindy 中弹出确认。
 4. 获准后，在 Cindy 新建一条自动化，绑定已有社群主任务。触发方式只选「事件」，来源选「麦田社群消费者」，事件选「麦田新互动」`maitian.interaction`。保留全部互动时，将平台和互动类型条件留空。新建自动化需要另行批准。社群任务按事件 ID 去重，做内部记录或生成回复草稿，外发仍需用户批准。
 5. 上线后，先在主日志看到 `STARTED`，再从自动化运行记录核对一条实际互动的完整麦田事件 ID。可用 `sqlite3 -readonly ~/.config/maitian-community/outbox.sqlite 'SELECT status,count(*) FROM outbox GROUP BY status'` 核对账本状态。正常重启沿用当前安装包和账本。
@@ -14,11 +14,25 @@
 
 插件先将 `STARTED` 写入 Node 进度日志，再向 Cindy 报告 `listening` 并读取当前订阅。确认列表为空时，暂停取件并按退避间隔检查本地订阅状态。Cindy 推送更新后，有订阅即在下一轮恢复取件。旧宿主缺少订阅读取接口时，插件继续取件，以发布回执为准。
 
-每轮最多扫描一百条元数据并发布一件。插件用完整麦田事件 ID 发布 `maitian.interaction`。事件时间采用毫秒时间戳，实际发生时间缺失时用入箱时间。事件主题仅包含平台和「新评论」或「新私信」。随事件发送的 `data` 限于 `eventId`、`eventType`、`platform`、`occurredAt` 和 `receivedAt`。其中 `occurredAt` 为 ISO 字符串，缺失时为空字符串。评论或私信正文、用户名、任务会话和文件路径留在各自的来源系统中。
+每轮最多扫描一百条元数据并发布一件。插件用完整麦田事件 ID 发布 `maitian.interaction`。事件时间采用毫秒时间戳，实际发生时间缺失时用入箱时间。事件主题仅包含平台和「新评论」或「新私信」。事件 `data` 字段如下。
+
+| 字段 | 内容 |
+| --- | --- |
+| `eventId` | 完整麦田事件 ID |
+| `eventType`、`platform` | 互动类型和平台 |
+| `occurredAt`、`receivedAt` | ISO 格式的发生和入箱时间。发生时间缺失时为空字符串 |
+| `subjectId` | 从收件箱读取。评论任务可传给只读麦田 MCP 的 `get_comment_thread({commentId: subjectId})` |
+| `conversationId` | 从收件箱读取。私信任务可传给只读麦田 MCP 的 `get_conversation({conversationId})` |
+
+两个查阅 ID 都随事件发送。缺失或超过 200 个 UTF-16 代码单元的值使用空字符串。超长时记录 `LOOKUP_ID_TOO_LONG`，避免用截断的 ID 查错对象。社群任务可用只读 MCP 查全文。正文、用户名、Cindy 任务会话 ID 和文件路径留在来源系统中。
 
 - `ok:true` 且 `accepted >= 1` 或 `duplicate:true` 时，将预留核销为 `accepted`。这表示宿主已入队或确认已收到该事件，业务处理状态以自动化运行记录为准。
 - `ok:true` 且 `accepted:0`、未确认重复时，释放预留，把事件放回待取件位置并退避重试。自动化暂停、没有订阅或筛选条件排除该事件时，可能收到这个回执。后续事件会在当前事件之后等待。
 - 发布失败、抛错或超时时，保留 `unknown` 预留，下一轮用同一事件 ID 重发。Cindy 的去重窗口为 24 小时，预留超过 20 小时则停止自动消费，等待人工核对。升级旧账本时，缺少可信创建时间的未知预留也交由人工核对。
+
+## 麦田侧回执（ack_event）
+
+插件只记录 Cindy 的入队结果。入队回执表示自动化收到触发事件。麦田的业务回执 `ack_event` 由处理结果决定，只有实际处理方知道该回执是 `replied`、`skipped`、`pending_human` 还是 `ignored`。本插件在发布成功时也只核销本地发件账，始终不调用 `ack_event`。社群沿用只读 MCP 权限，业务回执安排另议。
 
 ## 固定切换时刻
 
@@ -50,6 +64,7 @@
 | --- | --- |
 | `STARTED`，版本 `0.2.0` | 任一插件事件请求之前写入。若只在页面控制台看见 `STARTED progress` 或 `LEDGER_TIMEOUT report`，检查页面到 Node 的桥和主日志收集 |
 | `CLAIMED`，状态为 `baseline`、`idle` 或 `selected` | 核对 `phase=claim`。连续的 `idle` 只记录一次 |
+| `LOOKUP_ID_TOO_LONG` | 查阅 ID 超长。该字段置空，其余元数据照常发布 |
 | `PUBLISHED` | 发布回执确认入队或重复后出现，失败时查看 `phase=publish` |
 | `ACCEPTED` | 发件账已成功核销。若仅见 `PUBLISHED`，查 `phase=accept` 和发件账 |
 

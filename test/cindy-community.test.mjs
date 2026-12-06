@@ -30,11 +30,11 @@ function fixture(t) {
   const source = {inbox:path.join(dir,'inbox'),ops:path.join(dir,'ops')};
   fs.writeFileSync(path.join(dir,'sources.json'),JSON.stringify(source));
   const inbox = new DatabaseSync(source.inbox), ops = new DatabaseSync(source.ops);
-  inbox.exec('CREATE TABLE events(id TEXT PRIMARY KEY,type,platform,source,createdAt,receivedAt)');
+  inbox.exec('CREATE TABLE events(id TEXT PRIMARY KEY,type,platform,source,createdAt,receivedAt,subjectId TEXT,conversationId TEXT)');
   ops.exec('CREATE TABLE events(id TEXT PRIMARY KEY,type,platformCode,occurredAt)');
   t.after(() => {inbox.close(); ops.close(); fs.rmSync(dir,{recursive:true,force:true});});
   function add(id, occurred=iso(1), received=iso(2), kind='push', created=iso(2)) {
-    inbox.prepare("INSERT INTO events VALUES(?,'comment.created','Bili',?,?,?)").run(id,kind,created,received);
+    inbox.prepare("INSERT INTO events(id,type,platform,source,createdAt,receivedAt) VALUES(?,'comment.created','Bili',?,?,?)").run(id,kind,created,received);
     ops.prepare("INSERT OR IGNORE INTO events VALUES(?,'comment.created','Bili',?)").run(id,occurred);
   }
   const run = (now, generation='first') => worker.operate(dir,'claim',{generation,cutover},() => cutoff+now);
@@ -508,7 +508,7 @@ test('progress RPC accepts only whitelisted fields and never opens the ledger', 
   const stderr = t.mock.method(process.stderr,'write',() => true);
   const rpc = params => worker.handleRequest(dir,JSON.stringify({id:1,method:'progress',params}));
   for (const params of [
-    {code:'STARTED',version:'10.20.300'}, {code:'NO_SUBSCRIPTION'}, {code:'PUBLISHED'}, {code:'ACCEPTED'},
+    {code:'STARTED',version:'10.20.300'}, {code:'NO_SUBSCRIPTION'}, {code:'LOOKUP_ID_TOO_LONG'}, {code:'PUBLISHED'}, {code:'ACCEPTED'},
     ...['baseline','idle','selected'].map(status => ({code:'CLAIMED',status})),
   ]) {
     assert.deepEqual(rpc(params).result,{status:'reported'});
@@ -541,13 +541,37 @@ test('published payload uses the full stable ID and only the approved metadata',
   assert.deepEqual(host.published,[
     {
       id:'platform:comment:full-id',type:'maitian.interaction',occurredAt:cutoff+1,subject:'Bili 新评论',
-      data:{eventId:'platform:comment:full-id',eventType:'comment.created',platform:'Bili',occurredAt:iso(1),receivedAt:iso(2)},
+      data:{eventId:'platform:comment:full-id',eventType:'comment.created',platform:'Bili',occurredAt:iso(1),receivedAt:iso(2),subjectId:'',conversationId:''},
     },
     {
       id:'platform:dm:full-id',type:'maitian.interaction',occurredAt:cutoff+2,subject:'Bili 新私信',
-      data:{eventId:'platform:dm:full-id',eventType:'dm.received',platform:'Bili',occurredAt:'',receivedAt:iso(2)},
+      data:{eventId:'platform:dm:full-id',eventType:'dm.received',platform:'Bili',occurredAt:'',receivedAt:iso(2),subjectId:'',conversationId:''},
     },
   ]);
+});
+
+test('publishes usable inbox lookup IDs and blanks overlong IDs, including during retry', async t => {
+  const {dir,inbox,ops,add,run} = fixture(t);
+  run(0);
+  add('comment');
+  add('dm');
+  const maxLengthId = 'c'.repeat(200);
+  inbox.prepare('UPDATE events SET subjectId=? WHERE id=?').run(maxLengthId,'comment');
+  inbox.prepare("UPDATE events SET type='dm.received',subjectId=?,conversationId=? WHERE id=?")
+    .run('x'.repeat(201),'conversation-key','dm');
+  ops.prepare("UPDATE events SET type='dm.received' WHERE id='dm'").run();
+  const host = ledgerHost(dir);
+  const progress = [];
+  const consumeOne = () => consume(host,'first',cutover,{progress:entry => progress.push(entry)});
+  await consumeOne();
+  host.receipt = () => ({ok:false});
+  await assert.rejects(consumeOne(),/PUBLISH_FAILED/);
+  host.receipt = () => ({ok:true,duplicate:true});
+  await consumeOne();
+  assert.deepEqual(host.published.map(({data}) => [data.subjectId,data.conversationId]),[
+    [maxLengthId,''], ['', 'conversation-key'], ['', 'conversation-key'],
+  ]);
+  assert.equal(progress.filter(entry => entry.code === 'LOOKUP_ID_TOO_LONG').length,2);
 });
 
 test('positive accepted count and duplicate each acknowledge the ledger once', async t => {
