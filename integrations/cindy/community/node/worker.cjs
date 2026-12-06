@@ -23,10 +23,11 @@ const reportPhases = new Map([
   ['PERMISSION_DENIED', ['resolve', 'send']],
   ['TARGET_REQUEST_REJECTED', ['resolve', 'send']],
   ['OWNER_MISMATCH', ['resolve']],
-  ['LEDGER_UNAVAILABLE', ['claim', 'accept']],
-  ['LEDGER_INVALID', ['claim', 'accept']],
+  ['LEDGER_UNAVAILABLE', ['claim', 'accept', 'release']],
+  ['LEDGER_INVALID', ['claim', 'accept', 'release']],
   ['CUTOVER_INVALID', ['claim']],
   ['CUTOVER_MISMATCH', ['claim']],
+  ['GENERATION_REUSED', ['claim']],
   ['SEND_FAILED', ['send']],
   ['ACCEPTANCE_UNVERIFIED', ['send']],
   ['PREVIOUS_DELIVERY_UNKNOWN', ['claim']],
@@ -90,6 +91,12 @@ function operate(directory, method, params, clock = Date.now) {
       if (state.prepare("UPDATE outbox SET status='accepted',task=? WHERE requestKey=? AND status='unknown'")
           .run(params.task, params.requestKey).changes !== 1) throw new WorkerError('LEDGER_INVALID');
       result = {status:'accepted'};
+    } else if (method === 'release') {
+      if (!['TASK_BUSY', 'DELIVERY_REJECTED'].includes(params?.code) ||
+          typeof params.requestKey !== 'string' ||
+          state.prepare("DELETE FROM outbox WHERE requestKey=? AND status='unknown'")
+            .run(params.requestKey).changes !== 1) throw new WorkerError('LEDGER_INVALID');
+      result = {status:'released'};
     } else if (method === 'claim') {
       inbox = new DatabaseSync(config.inbox, {readOnly:true});
       ops = new DatabaseSync(config.ops, {readOnly:true});
@@ -98,6 +105,10 @@ function operate(directory, method, params, clock = Date.now) {
       const cutoff = parseCutover(params.cutover);
       if (!Number.isFinite(cutoff) || cutoff > clock()) throw new WorkerError('CUTOVER_INVALID');
       const epoch = state.prepare('SELECT * FROM epochs ORDER BY rowid DESC LIMIT 1').get();
+      if (epoch && epoch.generation !== generation &&
+          state.prepare('SELECT 1 FROM epochs WHERE generation=?').get(generation)) {
+        throw new WorkerError('GENERATION_REUSED');
+      }
       if (epoch && epoch.cutoff !== cutoff) throw new WorkerError('CUTOVER_MISMATCH');
       if (!epoch || generation !== epoch.generation) {
         inbox.exec('BEGIN');
@@ -126,12 +137,15 @@ function operate(directory, method, params, clock = Date.now) {
         const now = clock();
         const excluded = state.prepare('SELECT 1 FROM excluded_events WHERE id_hash=?');
         const lookup = ops.prepare('SELECT type,platformCode,occurredAt FROM events WHERE id=?');
+        const reserved = state.prepare('SELECT 1 FROM outbox WHERE target=? AND eventId=? AND action=?');
+        const insert = state.prepare("INSERT INTO outbox VALUES(?,?,?,?,'unknown',NULL)");
         let cursor = epoch.cursor;
         for (const row of rows) {
           const created = timestamp(row.createdAt);
           const received = timestamp(row.receivedAt);
           if (row.source !== 'push' || !['comment.created','dm.received'].includes(row.type) ||
-              !(created > epoch.cutoff && received > epoch.cutoff) || excluded.get(idHash(row.id))) {
+              !(created > epoch.cutoff && received > epoch.cutoff) || excluded.get(idHash(row.id)) ||
+              reserved.get(target,row.id,action)) {
             cursor = row.rowid;
             continue;
           }
@@ -148,10 +162,9 @@ function operate(directory, method, params, clock = Date.now) {
             cursor = row.rowid;
             continue;
           }
-          cursor = row.rowid;
           const key = createHash('sha256').update(JSON.stringify([target,row.id,action])).digest('hex');
-          const insert = state.prepare("INSERT OR IGNORE INTO outbox VALUES(?,?,?,?,'unknown',NULL)");
-          if (!insert.run(key,row.id,target,action).changes) continue;
+          // Keep the cursor before the reserved event until it is accepted or safely released.
+          insert.run(key,row.id,target,action);
           result = {requestKey:key,event:{id:row.id,type:row.type,platform:row.platform,
             occurredAt:original.occurredAt,receivedAt:row.receivedAt}};
           break;
@@ -179,13 +192,13 @@ function handleRequest(directory, line) {
   try {
     const request = JSON.parse(line);
     id = request.id;
-    if (!['report', 'claim', 'accept'].includes(request.method)) throw new WorkerError('INVALID_REQUEST');
+    if (!['report', 'claim', 'accept', 'release'].includes(request.method)) throw new WorkerError('INVALID_REQUEST');
     method = request.method;
     const result = method === 'report' ? report(request.params) : operate(directory, method, request.params);
     return {jsonrpc: '2.0', id, result};
   } catch (error) {
     const code = error instanceof WorkerError ? error.code :
-      method === 'claim' || method === 'accept' ? 'SQLITE_ERROR' : 'INVALID_REQUEST';
+      method !== 'report' && method !== 'unknown' ? 'SQLITE_ERROR' : 'INVALID_REQUEST';
     log({code, phase: method});
     return {jsonrpc: '2.0', id, error: {
       code: -32000, message: 'community consumer operation failed', data: {code}

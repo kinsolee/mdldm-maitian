@@ -25,13 +25,16 @@
 | --- | --- |
 | `MISSING_CAPABILITY`、`RESOLVE_FAILED` | 宿主能力未就绪或归属查询失败，退避重试 |
 | `LEDGER_UNAVAILABLE`、`UNEXPECTED_FAILURE` | 账本接口或其他运行错误，退避重试 |
-| `PERMISSION_DENIED`、`TARGET_REQUEST_REJECTED` | 宿主拒绝、撤销权限或明确标记目标调用不可重试，永久停止 |
+| `PERMISSION_DENIED`、`TARGET_REQUEST_REJECTED` | 权限被拒绝、撤销或目标请求不可重试，永久停止。`DELIVERY_REJECTED` 明确未入队，先释放本地预留 |
 | `OWNER_MISMATCH`、`ACCEPTANCE_UNVERIFIED` | 目标归属或排队回执核对失败，永久停止 |
-| `SEND_FAILED` | 发送抛错，账本保留 `unknown`。退避后只重查账本，命中 `PREVIOUS_DELIVERY_UNKNOWN` 就停 |
+| `SEND_FAILED` | `TASK_BUSY` 表示本次未入队，释放本地预留后用原请求键退避重试。发送结果不明时保留 `unknown`，退避后只重查账本并永久停止 |
 | `PREVIOUS_DELIVERY_UNKNOWN` | 发件账有未知投递，永久停止，等待人工核对 |
 | `EVENT_SKIPPED` | 事件入箱超过 10 分钟，来源记录仍缺失或时间仍超前，跳过该行并继续轮询 |
 | `LEDGER_INVALID` | 发件账文件校验、来源别名校验或回执落账校验失败，永久停止 |
+| `GENERATION_REUSED` | 旧 generation 在更新后的 epoch 之后被重新启用，永久停止 |
 | `CUTOVER_INVALID`、`CUTOVER_MISMATCH` | 包内切换时间无效、在未来或与账本不一致，永久停止 |
+
+Cindy 0.1.160 的目标桥主要依靠 `error.code`，页面收不到宿主的 `retryable` 字段。发送过程中报告权限拒绝时仍保留预留，因为权限也可能在主机排队后变化。宿主若返回 `DELIVERY_UNCERTAIN`，或者错误码缺失或无法识别，也保留 `unknown`。
 
 遇到 `PREVIOUS_DELIVERY_UNKNOWN`，先只读查看独立发件账中的 `unknown` 条目和事件 ID，再在固定伙伴的主对话与排队记录中核对同一个事件 ID，确认该输入是否已被接收。确认已接收时，由维护者获批后将对应账目核销为 `accepted`。确认未接收时，由维护者先决定是否补发并记录处理结果，再获批处置该账目。无法确认时保留 `unknown`，避免再次投递。账目处置完成后重启同一安装包，扫描从保存的水位继续。
 

@@ -6,7 +6,7 @@ const cutover = null;
 const target = Object.freeze({kind: 'bot', id: 'bot_1796470231848_1jq943'});
 const normalDelay = 5000;
 const maxDelay = 300000;
-const ledgerStops = new Set(['LEDGER_INVALID', 'CUTOVER_INVALID', 'CUTOVER_MISMATCH']);
+const ledgerStops = new Set(['LEDGER_INVALID', 'CUTOVER_INVALID', 'CUTOVER_MISMATCH', 'GENERATION_REUSED']);
 
 class ConsumerError extends Error {
   constructor(code, phase, permanent = false) {
@@ -66,7 +66,13 @@ async function consume(host, generation, task, switchedAt) {
       text: '麦田社群内部事件通知，仅记录元数据。禁止对外操作。\n' + JSON.stringify(claim.event)
     });
   } catch (error) {
-    throw targetFailure(error, 'send', 'SEND_FAILED');
+    const code = error?.code;
+    if (code === 'TASK_BUSY' || code === 'DELIVERY_REJECTED') {
+      await rpc('release', {requestKey: claim.requestKey, code});
+      if (code === 'DELIVERY_REJECTED') throw new ConsumerError('TARGET_REQUEST_REJECTED', 'send', true);
+    }
+    // The host can report a permission change after sending. Keep the reservation.
+    throw targetFailure({code}, 'send', 'SEND_FAILED');
   }
   if (receipt?.accepted !== true || receipt.delivery !== 'queue' || receipt.taskId !== task) {
     throw new ConsumerError('ACCEPTANCE_UNVERIFIED', 'send', true);

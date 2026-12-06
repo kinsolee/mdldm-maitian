@@ -318,6 +318,7 @@ test('denied, revoked or explicitly nonretryable target errors stop resolve and 
       [{code:'PERMISSION_REVOKED'}, 'PERMISSION_DENIED'],
       [{retryable:false}, 'TARGET_REQUEST_REJECTED'],
     ]) {
+      if (phase === 'send' && fields.retryable === false) continue;
       const host = fakeHost();
       const timer = fakeTimer();
       const resolve = host.targets.resolve;
@@ -382,7 +383,7 @@ test('existing ledger retains its stored legacy cutoff and cursor on upgrade', t
   const check = new DatabaseSync(path.join(dir,'outbox.sqlite'),{readOnly:true});
   try {
     const rows = check.prepare('SELECT generation,cutoff,cursor FROM epochs').all();
-    assert.deepEqual(rows.map(row => ({...row})),[{generation:'legacy',cutoff,cursor:2}]);
+    assert.deepEqual(rows.map(row => ({...row})),[{generation:'legacy',cutoff,cursor:1}]);
   } finally {
     check.close();
   }
@@ -417,7 +418,7 @@ test('missing ops event holds the cursor, then expires with a redacted report', 
     assert.equal(ledger.prepare('SELECT cursor FROM epochs').get().cursor,0);
     const claim = run(600003);
     assert.equal(claim.event.id,'following-event');
-    assert.equal(ledger.prepare('SELECT cursor FROM epochs').get().cursor,2);
+    assert.equal(ledger.prepare('SELECT cursor FROM epochs').get().cursor,1);
     assert.deepEqual(stderr.mock.calls.map(call => call.arguments[0]),[
       '[maitian-community] {"code":"EVENT_SKIPPED","phase":"claim","attempt":1,"nextRetryMs":5000,"permanent":false}\n',
     ]);
@@ -480,4 +481,87 @@ test('mismatched and duplicate accept keys permanently stop scheduling', async t
   }
   assert.deepEqual(stderr.mock.calls.map(call => call.arguments[0]),
     Array(2).fill('[maitian-community] {"code":"LEDGER_INVALID","phase":"accept"}\n'));
+});
+
+test('only confirmed non-delivery releases a reservation and TASK_BUSY retries the same key once', async t => {
+  for (const [error, released, retry] of [
+    [{code:'TASK_BUSY'}, true, true],
+    [{code:'DELIVERY_REJECTED'}, true, false],
+    [{code:'DELIVERY_UNCERTAIN'}, false, false],
+    [{code:'UNKNOWN_ERROR',retryable:false}, false, false],
+    [{}, false, false],
+  ]) {
+    const {dir,add,run} = fixture(t);
+    run(0);
+    add('event');
+    const host = fakeHost();
+    const request = host.node.request;
+    const releases = [];
+    host.node.request = async args => {
+      if (args.method === 'report') return request(args);
+      if (args.method === 'release') releases.push({...args.params});
+      return {ok:true,result:worker.operate(dir,args.method,args.params,() => cutoff+5)};
+    };
+    const keys = [];
+    let accepted = 0;
+    host.targets.send = async ({requestKey}) => {
+      keys.push(requestKey);
+      if (keys.length === 1) throw Object.assign(Error('private send error'),error);
+      accepted++;
+      return {accepted:true,taskId:'canonical',delivery:'queue'};
+    };
+    const timer = fakeTimer();
+    await startConsumer(() => host,'first','canonical',cutover,timer.schedule);
+    assert.deepEqual(releases,released ? [{requestKey:keys[0],code:error.code}] : []);
+    if (retry) {
+      assert.equal(host.reports[0].code,'SEND_FAILED');
+      await timer.run(5000);
+      await timer.run(5000);
+      assert.deepEqual(keys,[keys[0],keys[0]]);
+      assert.equal(accepted,1);
+    } else if (released) {
+      assert.deepEqual(host.reports.map(r => [r.code,r.permanent]),[['TARGET_REQUEST_REJECTED',true]]);
+      assert.deepEqual(timer.pending,[]);
+    } else {
+      await timer.run(5000);
+      assert.equal(keys.length,1);
+      assert.deepEqual(host.reports.map(r => [r.code,r.permanent]),
+        [['SEND_FAILED',false],['PREVIOUS_DELIVERY_UNKNOWN',true]]);
+      assert.deepEqual(timer.pending,[]);
+    }
+  }
+});
+
+test('release rejects ambiguous codes and mismatched or accepted keys', t => {
+  const {dir,add,run} = fixture(t);
+  run(0);
+  add('event');
+  const claim = run(5);
+  const release = (requestKey,code) => worker.operate(dir,'release',{requestKey,code});
+  assert.throws(() => release(claim.requestKey,'PERMISSION_DENIED'),/LEDGER_INVALID/);
+  assert.throws(() => release('wrong','TASK_BUSY'),/LEDGER_INVALID/);
+  assert.equal(run(6).status,'unknown');
+  worker.operate(dir,'accept',{requestKey:claim.requestKey,task:'canonical'});
+  assert.throws(() => release(claim.requestKey,'TASK_BUSY'),/LEDGER_INVALID/);
+  assert.equal(run(7).status,'idle');
+});
+
+test('reactivating an older generation produces a permanent error without replacing the latest epoch', async t => {
+  const {dir,run} = fixture(t);
+  assert.equal(run(0).status,'baseline');
+  assert.equal(run(1,'second').status,'baseline');
+  const stderr = t.mock.method(process.stderr,'write',() => true);
+  const host = fakeHost();
+  const request = host.node.request;
+  host.node.request = async args => {
+    if (args.method === 'report') return request(args);
+    const result = worker.handleRequest(dir,JSON.stringify({id:1,...args}));
+    return {ok:false,errorCode:'PROTOCOL_ERROR',data:result.error.data};
+  };
+  const timer = fakeTimer();
+  await startConsumer(() => host,'first','canonical',cutover,timer.schedule);
+  assert.deepEqual(host.reports,[{code:'GENERATION_REUSED',phase:'claim',attempt:1,nextRetryMs:null,permanent:true}]);
+  assert.deepEqual(timer.pending,[]);
+  assert.equal(run(2,'second').status,'idle');
+  assert.equal(stderr.mock.calls[0].arguments[0],'[maitian-community] {"code":"GENERATION_REUSED","phase":"claim"}\n');
 });
