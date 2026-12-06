@@ -144,7 +144,7 @@ function startConsumer(getHost, generation, task, switchedAt, schedule = setTime
   async function tick() {
     const host = getHost();
     try {
-      if (!started) {
+      if (!started && typeof host?.node?.request === 'function') {
         started = true;
         await log(host, 'progress', {code: 'STARTED', version});
       }
@@ -167,6 +167,7 @@ function startConsumer(getHost, generation, task, switchedAt, schedule = setTime
       const {code, phase, permanent} = error instanceof ConsumerError
         ? error : new ConsumerError('UNEXPECTED_FAILURE', 'tick');
       resolved = false;
+      previousClaimStatus = undefined;
       attempt++;
       await log(host, 'report', {
         code, phase, attempt, nextRetryMs: permanent ? null : delay, permanent

@@ -21,7 +21,7 @@ const reportPhases = new Map([
   ['MISSING_CAPABILITY', ['startup']],
   ['RESOLVE_TIMEOUT', ['resolve']],
   ['SEND_TIMEOUT', ['send']],
-  ['LEDGER_TIMEOUT', ['claim', 'accept', 'release', 'report']],
+  ['LEDGER_TIMEOUT', ['claim', 'accept', 'release']],
   ['RESOLVE_FAILED', ['resolve']],
   ['PERMISSION_DENIED', ['resolve', 'send']],
   ['TARGET_REQUEST_REJECTED', ['resolve', 'send']],
@@ -62,7 +62,8 @@ function report(params) {
 function progress(params) {
   const {code, version, status} = params ?? {};
   const fieldCount = Object.keys(params ?? {}).length;
-  if (code === 'STARTED' && version === '0.1.2' && fieldCount === 2) {
+  if (code === 'STARTED' && typeof version === 'string' && version.length <= 20 &&
+      /^\d+\.\d+\.\d+$/.test(version) && fieldCount === 2) {
     log({code, version});
   } else if (code === 'CLAIMED' && ['baseline', 'idle', 'selected'].includes(status) && fieldCount === 2) {
     log({code, status});
