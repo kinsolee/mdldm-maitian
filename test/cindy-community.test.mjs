@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import {Worker} from 'node:worker_threads';
+import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import worker from '../integrations/cindy/community/node/worker.cjs';
 
@@ -16,6 +17,14 @@ const cutoff = Date.UTC(2026,11,1);
 const iso = n => new Date(cutoff+n).toISOString();
 
 const cutover = iso(0);
+const invalidCutovers = [
+  '2026-02-29T00:00:00Z',
+  '2026-04-31T00:00:00Z',
+  '2026-02-31T00:00:00Z',
+  '2026-12-01T24:00:00Z',
+  '2026-12-01T00:00:00+25:00',
+  '2026-12-01T00:00:00+08:60',
+];
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'maitian-test-'));
@@ -281,8 +290,14 @@ test('invalid, future and mismatched cutovers never change the epoch', t => {
   const {dir, add, run} = fixture(t);
   const stderr = t.mock.method(process.stderr, 'write', () => true);
   const claim = (generation, cutover) => worker.operate(dir,'claim',{generation,cutover},() => cutoff+5);
-  for (const date of [null,'invalid','2026-12-01T00:00:00',iso(10)]) {
+  for (const date of [null,'invalid','2026-12-01T00:00:00',iso(10),...invalidCutovers]) {
     assert.throws(() => claim('first',date),/CUTOVER_INVALID/);
+  }
+  const ledger = new DatabaseSync(path.join(dir,'outbox.sqlite'),{readOnly:true});
+  try {
+    assert.equal(ledger.prepare("SELECT name FROM sqlite_schema WHERE name='epochs'").get(),undefined);
+  } finally {
+    ledger.close();
   }
   add('gap');
   assert.equal(run(5).status,'baseline');
@@ -295,4 +310,81 @@ test('invalid, future and mismatched cutovers never change the epoch', t => {
   assert.equal(response.error.data.code,'CUTOVER_MISMATCH');
   assert.equal(stderr.mock.calls.at(-1).arguments[0],'[maitian-community] {"code":"CUTOVER_MISMATCH","phase":"claim"}\n');
   assert.equal(run(6).event.id,'gap');
+});
+
+test('denied, revoked or explicitly nonretryable target errors stop resolve and send', async () => {
+  for (const phase of ['resolve', 'send']) {
+    for (const [fields, code] of [
+      [{code:'PERMISSION_DENIED'}, 'PERMISSION_DENIED'],
+      [{code:'PERMISSION_REVOKED'}, 'PERMISSION_DENIED'],
+      [{retryable:false}, 'TARGET_REQUEST_REJECTED'],
+    ]) {
+      const host = fakeHost();
+      const timer = fakeTimer();
+      const resolve = host.targets.resolve;
+      let resolves = 0;
+      let sends = 0;
+      const rejectTarget = () => { throw Object.assign(Error('private diagnostic'), fields); };
+      host.targets.resolve = async args => {
+        resolves++;
+        return phase === 'resolve' ? rejectTarget() : resolve(args);
+      };
+      host.targets.send = async () => { sends++; rejectTarget(); };
+      const request = host.node.request;
+      host.node.request = async args => args.method === 'claim'
+        ? {ok:true,result:{requestKey:'key',event:{}}} : request(args);
+      await startConsumer(() => host, 'first', 'canonical', cutover, timer.schedule);
+      assert.deepEqual(host.reports, [{code, phase, attempt:1, nextRetryMs:null, permanent:true}]);
+      assert.deepEqual(timer.pending, []);
+      assert.equal(resolves, 1);
+      assert.equal(sends, phase === 'send' ? 1 : 0);
+    }
+  }
+});
+
+test('staging validates the calendar and replaces only the three release constants', t => {
+  const {dir} = fixture(t);
+  const script = fileURLToPath(new URL('../scripts/stage-community-consumer.mjs', import.meta.url));
+  const destination = path.join(dir,'staged');
+  const run = cutover => spawnSync(process.execPath,[script,destination,'fake_session',cutover],{encoding:'utf8'});
+  for (const text of [...invalidCutovers,'2999-01-01T00:00:00Z']) {
+    assert.equal(run(text).status,1,text);
+    assert.equal(fs.existsSync(destination),false,text);
+  }
+  const leapDay = '2024-02-29T09:10:11.1+08:00';
+  const result = run(leapDay);
+  assert.equal(result.status,0,result.stderr);
+  const staged = fs.readFileSync(path.join(destination,'main.js'),'utf8');
+  assert.match(staged,/^const activation = "[0-9a-f-]{36}";$/m);
+  assert.ok(staged.includes('const session = "fake_session";'));
+  assert.ok(staged.includes(`const cutover = "${leapDay}";`));
+  assert.equal(staged.replace(/^const activation = .+;$/m,'const activation = null;')
+    .replace('const session = "fake_session";','const session = null;')
+    .replace(`const cutover = "${leapDay}";`,'const cutover = null;'),main);
+  for (const file of ['ghost.json','node/cutover.cjs','node/worker.cjs']) {
+    assert.deepEqual(fs.readFileSync(path.join(destination,file)),
+      fs.readFileSync(new URL('../integrations/cindy/community/' + file,import.meta.url)));
+  }
+  assert.equal(worker.operate(dir,'claim',{generation:'leap-day',cutover:leapDay}).status,'baseline');
+});
+
+test('existing ledger retains its stored legacy cutoff and cursor on upgrade', t => {
+  const {dir,add} = fixture(t);
+  const ledger = new DatabaseSync(path.join(dir,'outbox.sqlite'));
+  ledger.exec('CREATE TABLE epochs(generation TEXT PRIMARY KEY, cutoff INTEGER, cursor INTEGER)');
+  ledger.prepare('INSERT INTO epochs VALUES(?,?,?)').run('legacy',cutoff,1);
+  ledger.close();
+  add('already-scanned');
+  add('after-cursor');
+  assert.throws(() => worker.operate(dir,'claim',{generation:'new',cutover:iso(1)},() => cutoff+5),
+    /CUTOVER_MISMATCH/);
+  const claim = worker.operate(dir,'claim',{generation:'legacy',cutover:'2026-12-01T08:00:00+08:00'},() => cutoff+5);
+  assert.equal(claim.event.id,'after-cursor');
+  const check = new DatabaseSync(path.join(dir,'outbox.sqlite'),{readOnly:true});
+  try {
+    const rows = check.prepare('SELECT generation,cutoff,cursor FROM epochs').all();
+    assert.deepEqual(rows.map(row => ({...row})),[{generation:'legacy',cutoff,cursor:2}]);
+  } finally {
+    check.close();
+  }
 });

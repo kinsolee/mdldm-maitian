@@ -17,6 +17,14 @@ class ConsumerError extends Error {
   }
 }
 
+function targetFailure(error, phase, fallback) {
+  if (error?.code === 'PERMISSION_DENIED' || error?.code === 'PERMISSION_REVOKED') {
+    return new ConsumerError('PERMISSION_DENIED', phase, true);
+  }
+  if (error?.retryable === false) return new ConsumerError('TARGET_REQUEST_REJECTED', phase, true);
+  return new ConsumerError(fallback, phase);
+}
+
 async function consume(host, generation, task, switchedAt) {
   if (!generation || !task || !switchedAt) return 'disabled';
   if (typeof host?.targets?.resolve !== 'function' || typeof host.targets.send !== 'function' ||
@@ -26,8 +34,8 @@ async function consume(host, generation, task, switchedAt) {
   let owner;
   try {
     owner = await host.targets.resolve({session: task});
-  } catch {
-    throw new ConsumerError('RESOLVE_FAILED', 'resolve');
+  } catch (error) {
+    throw targetFailure(error, 'resolve', 'RESOLVE_FAILED');
   }
   if (owner?.kind !== target.kind || owner.id !== target.id) {
     throw new ConsumerError('OWNER_MISMATCH', 'resolve', true);
@@ -57,8 +65,8 @@ async function consume(host, generation, task, switchedAt) {
       target, delivery: 'queue', requestKey: claim.requestKey,
       text: '麦田社群内部事件通知，仅记录元数据。禁止对外操作。\n' + JSON.stringify(claim.event)
     });
-  } catch {
-    throw new ConsumerError('SEND_FAILED', 'send');
+  } catch (error) {
+    throw targetFailure(error, 'send', 'SEND_FAILED');
   }
   if (receipt?.accepted !== true || receipt.delivery !== 'queue' || receipt.taskId !== task) {
     throw new ConsumerError('ACCEPTANCE_UNVERIFIED', 'send', true);

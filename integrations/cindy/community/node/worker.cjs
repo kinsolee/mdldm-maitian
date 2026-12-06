@@ -3,11 +3,11 @@ const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const {parseCutover, timestampFormat} = require('./cutover.cjs');
 
 const target = 'bot_1796470231848_1jq943';
 const action = 'notify';
 const idHash = id => createHash('sha256').update(id).digest('hex');
-const timestampFormat = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,3})?(Z|[+-]\d\d:\d\d)$/;
 const timestamp = text => typeof text === 'string' && timestampFormat.test(text) ? Date.parse(text) : NaN;
 function afterCutover(text, cutoff, now) {
   const value = timestamp(text);
@@ -24,6 +24,8 @@ class WorkerError extends Error {
 const reportPhases = new Map([
   ['MISSING_CAPABILITY', ['startup']],
   ['RESOLVE_FAILED', ['resolve']],
+  ['PERMISSION_DENIED', ['resolve', 'send']],
+  ['TARGET_REQUEST_REJECTED', ['resolve', 'send']],
   ['OWNER_MISMATCH', ['resolve']],
   ['LEDGER_UNAVAILABLE', ['claim', 'accept']],
   ['LEDGER_INVALID', ['claim', 'accept']],
@@ -95,7 +97,7 @@ function operate(directory, method, params, clock = Date.now) {
       ops = new DatabaseSync(config.ops, {readOnly:true});
       const {generation} = params;
       if (typeof generation !== 'string' || !generation.length) throw new WorkerError('INVALID_REQUEST');
-      const cutoff = timestamp(params.cutover);
+      const cutoff = parseCutover(params.cutover);
       if (!Number.isFinite(cutoff) || cutoff > clock()) throw new WorkerError('CUTOVER_INVALID');
       const epoch = state.prepare('SELECT * FROM epochs ORDER BY rowid DESC LIMIT 1').get();
       if (epoch && epoch.cutoff !== cutoff) throw new WorkerError('CUTOVER_MISMATCH');

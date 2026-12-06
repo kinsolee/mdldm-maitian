@@ -25,6 +25,7 @@
 | --- | --- |
 | `MISSING_CAPABILITY`、`RESOLVE_FAILED` | 宿主能力未就绪或归属查询失败，退避重试 |
 | `LEDGER_UNAVAILABLE`、`SEND_FAILED`、`UNEXPECTED_FAILURE` | 账本接口、排队调用或其他运行错误，退避重试 |
+| `PERMISSION_DENIED`、`TARGET_REQUEST_REJECTED` | 宿主拒绝、撤销权限或明确标记目标调用不可重试，永久停止 |
 | `OWNER_MISMATCH`、`ACCEPTANCE_UNVERIFIED` | 目标归属或排队回执核对失败，永久停止 |
 | `PREVIOUS_DELIVERY_UNKNOWN` | 发件账有未知投递，永久停止。排队调用抛错后下一次 claim 也会命中此保护 |
 | `LEDGER_INVALID` | 发件账文件校验、来源别名校验或回执落账校验失败，永久停止 |
