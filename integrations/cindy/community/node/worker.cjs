@@ -24,6 +24,8 @@ class WorkerError extends Error {
 const reportPhases = new Map([
   ['MISSING_CAPABILITY', ['startup']],
   ['PUBLISH_TIMEOUT', ['publish']],
+  ['STATUS_TIMEOUT', ['status']],
+  ['SUBSCRIPTIONS_TIMEOUT', ['subscriptions']],
   ['PUBLISH_FAILED', ['publish']],
   ['LEDGER_TIMEOUT', ['claim', 'pending', 'accept', 'finish']],
   ['LEDGER_UNAVAILABLE', ['claim', 'pending', 'accept', 'finish']],

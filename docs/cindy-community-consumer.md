@@ -50,14 +50,16 @@ Cindy 的去重依赖宿主收据。Cindy 0.1.160 宿主的 `pruneReceipts` 实�
 
 在 Cindy 主日志搜索 `[maitian-community]`，Node worker 写入 stderr 的行归为 `ghost node stderr`。故障报告包含类别码、阶段、连续失败次数、下次重试延迟（毫秒）和是否永久停止。永久停止的延迟为 `null`，插件向宿主报告 `error`。恢复运行时，插件重新报告 `listening`。日志请求超过 5 秒或无法写入时，页面控制台记录类别和阶段，主循环按原结果继续。
 
+表中标为「进度」的类别经 `progress` 输出，仅记录类别码。它们没有 `attempt` 或 `phase` 字段。
+
 | 类别码 | 处理 |
 | --- | --- |
 | `MISSING_CAPABILITY` | 宿主能力未就绪，退避重试 |
-| `NO_SUBSCRIPTION` | 首次确认没有订阅时记录进度。此时只重试已有未知预留。订阅恢复后，按原游标补投积压的合格事件 |
+| `NO_SUBSCRIPTION` | 进度。首次确认没有订阅时记录进度。此时只重试已有未知预留。订阅恢复后，按原游标补投积压的合格事件 |
 | `PUBLISH_FAILED`、`PUBLISH_TIMEOUT` | 发布未取得有效回执或 30 秒超时，保留预留，退避后用同一事件 ID 重试 |
-| `NOT_ACCEPTED` | 宿主本次收下零条且未标记重复，记为终态 `not_accepted`，继续取件 |
-| `DUPLICATE_UNCONFIRMED` | 宿主标记重复但本次未确认入队，记为终态 `duplicate_unconfirmed`，继续取件 |
-| `EVENT_ID_TOO_LONG` | 事件 ID 超过宿主长度上限，记为终态 `unpublishable`，继续取件 |
+| `NOT_ACCEPTED` | 进度。宿主本次收下零条且未标记重复，记为终态 `not_accepted`，继续取件 |
+| `DUPLICATE_UNCONFIRMED` | 进度。宿主标记重复但本次未确认入队，记为终态 `duplicate_unconfirmed`，继续取件 |
+| `EVENT_ID_TOO_LONG` | 进度。事件 ID 超过宿主长度上限，记为终态 `unpublishable`，继续取件 |
 | `LEDGER_TIMEOUT` | `phase=claim/pending/accept/finish` 表示相应账本操作 15 秒未返回，退避后以账本状态为准。`phase=report` 的日志调用超时只出现在页面控制台 |
 | `LEDGER_UNAVAILABLE`、`UNEXPECTED_FAILURE` | 账本接口或其他运行错误，退避重试 |
 | `PREVIOUS_DELIVERY_STALE` | 未知预留超过 20 小时，或缺少可信创建时间，永久停止并等待人工核对 |
@@ -81,6 +83,8 @@ Cindy 的去重依赖宿主收据。Cindy 0.1.160 宿主的 `pruneReceipts` 实�
 
 - 暂停自动化可以停止新的任务触发。停用插件可以停止新的事件发布。已经交给 Cindy 的输入仍需在自动化队列和运行记录中核对。保留切换水位、发件账和切换时刻，恢复运行时继续沿用同一账本。
 - 持续出现 `NOT_ACCEPTED` 时，核对自动化是否启用、是否遇到熔断或运行次数上限，以及是否只选择该插件的 `maitian.interaction` 并清空所有筛选条件。订阅恢复后，从原游标继续投递积压事件。账本里已有的 `not_accepted` 保持终态。
+
+- 连续出现 `PUBLISH_FAILED` 时，先核对宿主是否接受插件清单声明的 `maitian.interaction`，并确认宿主版本达到清单中的 `minCindyVersion`。
 
 ### 核对并处置单条预留
 

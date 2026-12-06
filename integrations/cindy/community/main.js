@@ -104,9 +104,11 @@ async function consume(host, generation, switchedAt, {
     if (error instanceof ConsumerError) throw error;
     throw new ConsumerError('PUBLISH_FAILED', 'publish');
   }
-  if (receipt?.ok !== true) throw new ConsumerError('PUBLISH_FAILED', 'publish');
-  const accepted = Number.isSafeInteger(receipt.accepted) && receipt.accepted >= 1;
-  if (accepted) {
+  if (receipt?.ok !== true || (receipt.accepted !== undefined &&
+      (!Number.isSafeInteger(receipt.accepted) || receipt.accepted < 0))) {
+    throw new ConsumerError('PUBLISH_FAILED', 'publish');
+  }
+  if (receipt.accepted >= 1) {
     await progress({code: 'PUBLISHED'});
     return recordOutcome({...reservation, status: 'accepted', code: 'ACCEPTED'});
   }

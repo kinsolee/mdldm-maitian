@@ -251,6 +251,11 @@ test('report RPC rejects extra fields and arbitrary strings and never opens the 
   const rpc = (method, params) => worker.handleRequest(dir, JSON.stringify({id:1,method,params}));
   assert.deepEqual(rpc('report',safe).result,{status:'reported'});
   assert.equal(stderr.mock.calls[0].arguments[0], '[maitian-community] ' + JSON.stringify(safe) + '\n');
+  for (const [code,phase] of [['STATUS_TIMEOUT','status'],['SUBSCRIPTIONS_TIMEOUT','subscriptions']]) {
+    const timeout = {...safe,code,phase};
+    assert.deepEqual(rpc('report',timeout).result,{status:'reported'});
+    assert.equal(stderr.mock.calls.at(-1).arguments[0], '[maitian-community] ' + JSON.stringify(timeout) + '\n');
+  }
   for (const params of [
     {...safe, detail:'private string'},
     {...safe, code:'private string'},
@@ -560,6 +565,13 @@ test('published payload uses the full stable ID and only the approved metadata',
       data:{eventId:'platform:dm:full-id',eventType:'dm.received',platform:'Bili',occurredAt:'',receivedAt:iso(2),subjectId:'',conversationId:''},
     },
   ]);
+  const manifest = JSON.parse(fs.readFileSync(new URL('../integrations/cindy/community/ghost.json',import.meta.url)));
+  const [declaration] = manifest.routineEvents.events;
+  assert.deepEqual(declaration.fields,['eventType','platform']);
+  for (const event of host.published) {
+    assert.equal(event.type,declaration.type);
+    assert.ok(declaration.fields.every(field => Object.hasOwn(event.data,field)));
+  }
 });
 
 test('publishes usable inbox lookup IDs and blanks overlong IDs, including during retry', async t => {
@@ -637,6 +649,20 @@ test('consecutive zero-acceptance receipts still advance to each subsequent even
   for (let i = 0; i < 3; i++) await timer.run(5000);
   assert.deepEqual(host.published.map(event => event.id),['first','second','third']);
   assert.deepEqual(outbox(dir).map(row => row.status),Array(3).fill('not_accepted'));
+});
+
+test('invalid acceptance counts fail without recording delivery or duplicate outcomes', async t => {
+  const {dir,add,run} = fixture(t);
+  run(0);
+  add('event');
+  const host = ledgerHost(dir);
+  for (const accepted of [-1,0.5,'1']) {
+    host.receipt = () => ({ok:true,accepted,duplicate:true});
+    await assert.rejects(consume(host,'first',cutover),/PUBLISH_FAILED/);
+    assert.equal(outbox(dir)[0].status,'unknown');
+  }
+  assert.deepEqual(host.published.map(event => event.id),Array(3).fill('event'));
+  assert.equal(host.methods.some(method => method === 'accept' || method === 'finish'),false);
 });
 
 test('a duplicate on a fresh reservation does not establish acceptance', async t => {
