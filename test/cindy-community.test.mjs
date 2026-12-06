@@ -565,3 +565,31 @@ test('reactivating an older generation produces a permanent error without replac
   assert.equal(run(2,'second').status,'idle');
   assert.equal(stderr.mock.calls[0].arguments[0],'[maitian-community] {"code":"GENERATION_REUSED","phase":"claim"}\n');
 });
+
+test('excessively future timestamps are skipped and reported so the next valid event can be claimed', t => {
+  const stderr = t.mock.method(process.stderr,'write',() => true);
+  const farFuture = new Date(Date.UTC(2027,11,1)).toISOString();
+  for (const [occurred,received,created] of [
+    [iso(1),farFuture,iso(2)],
+    [iso(1),iso(2),farFuture],
+    [farFuture,iso(2),iso(2)],
+  ]) {
+    const {add,run} = fixture(t);
+    run(0);
+    add('private-future-event',occurred,received,'push',created);
+    add('normal-event');
+    assert.equal(run(5).event.id,'normal-event');
+  }
+  assert.deepEqual(stderr.mock.calls.map(call => call.arguments[0]),Array(3).fill(
+    '[maitian-community] {"code":"EVENT_SKIPPED","phase":"claim","attempt":1,"nextRetryMs":5000,"permanent":false}\n'));
+});
+
+test('a timestamp one minute ahead remains pending until the clock catches up', t => {
+  const {add,run} = fixture(t);
+  run(0);
+  add('slightly-future',iso(1),iso(60002));
+  add('normal-event');
+  assert.equal(run(2).status,'idle');
+  assert.equal(run(60001).status,'idle');
+  assert.equal(run(60002).event.id,'slightly-future');
+});

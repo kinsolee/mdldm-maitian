@@ -150,14 +150,16 @@ function operate(directory, method, params, clock = Date.now) {
             continue;
           }
           const original = lookup.get(row.id);
-          const occurred = original?.occurredAt === null ? null : timestamp(original?.occurredAt);
+          const occurred = original?.occurredAt == null ? null : timestamp(original.occurredAt);
           if (original && (original.type !== row.type || original.platformCode !== row.platform ||
               (occurred !== null && !(occurred > epoch.cutoff)))) {
             cursor = row.rowid;
             continue;
           }
-          if (!original || created > now || received > now || (occurred !== null && occurred > now)) {
-            if (now - received <= eventWaitMs) break;
+          const latest = Math.max(created, received, occurred ?? -Infinity);
+          const tooFarAhead = latest - now > eventWaitMs;
+          if (!original || latest > now) {
+            if (!tooFarAhead && now - received <= eventWaitMs) break;
             skipped++;
             cursor = row.rowid;
             continue;
