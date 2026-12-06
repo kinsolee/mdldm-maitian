@@ -21,6 +21,7 @@ function targetFailure(error, phase, fallback) {
   if (error?.code === 'PERMISSION_DENIED' || error?.code === 'PERMISSION_REVOKED') {
     return new ConsumerError('PERMISSION_DENIED', phase, true);
   }
+  // Cindy 0.1.160 only forwards code. Retain retryable for later targets bridges.
   if (error?.retryable === false) return new ConsumerError('TARGET_REQUEST_REJECTED', phase, true);
   return new ConsumerError(fallback, phase);
 }
