@@ -3,26 +3,78 @@ const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const {parseCutover, timestampFormat} = require('./cutover.cjs');
 
 const target = 'bot_1796470231848_1jq943';
 const action = 'notify';
+const eventWaitMs = 10 * 60 * 1000;
 const idHash = id => createHash('sha256').update(id).digest('hex');
-function afterCutover(text, cutoff, now) {
-  if (typeof text !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,3})?(Z|[+-]\d\d:\d\d)$/.test(text)) return false;
-  const value = Date.parse(text);
-  return cutoff < value && value <= now;
+const timestamp = text => typeof text === 'string' && timestampFormat.test(text) ? Date.parse(text) : NaN;
+class WorkerError extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+  }
+}
+
+const reportPhases = new Map([
+  ['MISSING_CAPABILITY', ['startup']],
+  ['RESOLVE_FAILED', ['resolve']],
+  ['PERMISSION_DENIED', ['resolve', 'send']],
+  ['TARGET_REQUEST_REJECTED', ['resolve', 'send']],
+  ['OWNER_MISMATCH', ['resolve']],
+  ['LEDGER_UNAVAILABLE', ['claim', 'accept', 'release']],
+  ['LEDGER_INVALID', ['claim', 'accept', 'release']],
+  ['CUTOVER_INVALID', ['claim']],
+  ['CUTOVER_MISMATCH', ['claim']],
+  ['GENERATION_REUSED', ['claim']],
+  ['SEND_FAILED', ['send']],
+  ['ACCEPTANCE_UNVERIFIED', ['send']],
+  ['PREVIOUS_DELIVERY_UNKNOWN', ['claim']],
+  ['EVENT_SKIPPED', ['claim']],
+  ['UNEXPECTED_FAILURE', ['tick']],
+]);
+
+function log(fields) {
+  process.stderr.write('[maitian-community] ' + JSON.stringify(fields) + '\n');
+}
+
+function report(params) {
+  const fields = ['code', 'phase', 'attempt', 'nextRetryMs', 'permanent'];
+  if (!params || typeof params !== 'object' || Object.keys(params).length !== fields.length ||
+      !fields.every(field => Object.hasOwn(params, field))) {
+    throw new WorkerError('INVALID_REPORT');
+  }
+  const {code, phase, attempt, nextRetryMs, permanent} = params;
+  if (!reportPhases.get(code)?.includes(phase) || !Number.isSafeInteger(attempt) || attempt < 1 ||
+      typeof permanent !== 'boolean' ||
+      (permanent ? nextRetryMs !== null : !Number.isInteger(nextRetryMs) || nextRetryMs < 5000 || nextRetryMs > 300000)) {
+    throw new WorkerError('INVALID_REPORT');
+  }
+  log({code, phase, attempt, nextRetryMs, permanent});
+  return {status: 'reported'};
 }
 
 function operate(directory, method, params, clock = Date.now) {
-  const config = JSON.parse(fs.readFileSync(path.join(directory, 'sources.json'), 'utf8'));
-  if (!path.isAbsolute(config.inbox) || !path.isAbsolute(config.ops)) throw Error('absolute input paths required');
+  let config;
+  try {
+    config = JSON.parse(fs.readFileSync(path.join(directory, 'sources.json'), 'utf8'));
+    if (!path.isAbsolute(config.inbox) || !path.isAbsolute(config.ops)) throw new WorkerError('SOURCES_UNAVAILABLE');
+  } catch {
+    throw new WorkerError('SOURCES_UNAVAILABLE');
+  }
   const ledger = path.join(directory, 'outbox.sqlite');
   if (fs.existsSync(ledger)) {
     const st = fs.lstatSync(ledger);
-    if (!st.isFile() || st.nlink !== 1) throw Error('invalid ledger');
+    if (!st.isFile() || st.nlink !== 1) throw new WorkerError('LEDGER_INVALID');
     for (const file of [config.inbox, config.ops]) {
-      const source = fs.statSync(file);
-      if (source.dev === st.dev && source.ino === st.ino) throw Error('ledger aliases source');
+      let source;
+      try {
+        source = fs.statSync(file);
+      } catch {
+        throw new WorkerError('SOURCES_UNAVAILABLE');
+      }
+      if (source.dev === st.dev && source.ino === st.ino) throw new WorkerError('LEDGER_INVALID');
     }
   }
   const state = new DatabaseSync(ledger);
@@ -34,22 +86,45 @@ function operate(directory, method, params, clock = Date.now) {
       CREATE TABLE IF NOT EXISTS outbox(requestKey TEXT PRIMARY KEY, eventId TEXT, target TEXT, action TEXT,
         status TEXT NOT NULL, task TEXT, UNIQUE(target,eventId,action));`);
     let result;
+    let skipped = 0;
     if (method === 'accept') {
       if (state.prepare("UPDATE outbox SET status='accepted',task=? WHERE requestKey=? AND status='unknown'")
-          .run(params.task, params.requestKey).changes !== 1) throw Error('invalid receipt');
+          .run(params.task, params.requestKey).changes !== 1) throw new WorkerError('LEDGER_INVALID');
       result = {status:'accepted'};
+    } else if (method === 'release') {
+      if (!['TASK_BUSY', 'DELIVERY_REJECTED'].includes(params?.code) ||
+          typeof params.requestKey !== 'string' ||
+          state.prepare("DELETE FROM outbox WHERE requestKey=? AND status='unknown'")
+            .run(params.requestKey).changes !== 1) throw new WorkerError('LEDGER_INVALID');
+      result = {status:'released'};
     } else if (method === 'claim') {
       inbox = new DatabaseSync(config.inbox, {readOnly:true});
       ops = new DatabaseSync(config.ops, {readOnly:true});
       const {generation} = params;
-      if (typeof generation !== 'string' || !generation.length) throw Error('missing activation');
+      if (typeof generation !== 'string' || !generation.length) throw new WorkerError('INVALID_REQUEST');
+      const cutoff = parseCutover(params.cutover);
+      if (!Number.isFinite(cutoff) || cutoff > clock()) throw new WorkerError('CUTOVER_INVALID');
       const epoch = state.prepare('SELECT * FROM epochs ORDER BY rowid DESC LIMIT 1').get();
+      if (epoch && epoch.generation !== generation &&
+          state.prepare('SELECT 1 FROM epochs WHERE generation=?').get(generation)) {
+        throw new WorkerError('GENERATION_REUSED');
+      }
+      if (epoch && epoch.cutoff !== cutoff) throw new WorkerError('CUTOVER_MISMATCH');
       if (!epoch || generation !== epoch.generation) {
         inbox.exec('BEGIN');
-        const {cursor} = inbox.prepare('SELECT COALESCE(MAX(rowid),0) cursor FROM events').get();
-        const cutoff = clock();
         const exclude = state.prepare('INSERT OR IGNORE INTO excluded_events VALUES(?)');
-        for (const {id} of inbox.prepare('SELECT id FROM events').iterate()) exclude.run(idHash(id));
+        let cursor = 0;
+        let seenPostCutover = false;
+        for (const row of inbox.prepare('SELECT rowid,id,receivedAt FROM events ORDER BY rowid').iterate()) {
+          const received = timestamp(row.receivedAt);
+          if (received > cutoff) {
+            seenPostCutover = true;
+            continue;
+          }
+          exclude.run(idHash(row.id));
+          // Later pre-cutover rows can be interleaved with arrivals that still need scanning.
+          if (received <= cutoff && !seenPostCutover) cursor = row.rowid;
+        }
         inbox.exec('COMMIT');
         state.prepare('INSERT INTO epochs VALUES(?,?,?)').run(generation, cutoff, cursor);
         result = {status:'baseline'};
@@ -62,24 +137,49 @@ function operate(directory, method, params, clock = Date.now) {
         const now = clock();
         const excluded = state.prepare('SELECT 1 FROM excluded_events WHERE id_hash=?');
         const lookup = ops.prepare('SELECT type,platformCode,occurredAt FROM events WHERE id=?');
-        const advance = state.prepare('UPDATE epochs SET cursor=? WHERE generation=?');
+        const reserved = state.prepare('SELECT 1 FROM outbox WHERE target=? AND eventId=? AND action=?');
+        const insert = state.prepare("INSERT INTO outbox VALUES(?,?,?,?,'unknown',NULL)");
+        let cursor = epoch.cursor;
         for (const row of rows) {
-          advance.run(row.rowid, generation);
-          if (row.source !== 'push' || !['comment.created','dm.received'].includes(row.type)) continue;
-          if (excluded.get(idHash(row.id))) continue;
+          const created = timestamp(row.createdAt);
+          const received = timestamp(row.receivedAt);
+          if (row.source !== 'push' || !['comment.created','dm.received'].includes(row.type) ||
+              !(created > epoch.cutoff && received > epoch.cutoff) || excluded.get(idHash(row.id)) ||
+              reserved.get(target,row.id,action)) {
+            cursor = row.rowid;
+            continue;
+          }
           const original = lookup.get(row.id);
-          if (original?.type !== row.type || original.platformCode !== row.platform ||
-              ![row.createdAt,row.receivedAt,original.occurredAt].every(t => afterCutover(t, epoch.cutoff, now))) continue;
+          const occurred = original?.occurredAt == null ? null : timestamp(original.occurredAt);
+          if (original && (original.type !== row.type || original.platformCode !== row.platform ||
+              (occurred !== null && !(occurred > epoch.cutoff)))) {
+            cursor = row.rowid;
+            continue;
+          }
+          const latest = Math.max(created, received, occurred ?? -Infinity);
+          const tooFarAhead = latest - now > eventWaitMs;
+          if (!original || latest > now) {
+            if (!tooFarAhead && now - received <= eventWaitMs) break;
+            skipped++;
+            cursor = row.rowid;
+            continue;
+          }
           const key = createHash('sha256').update(JSON.stringify([target,row.id,action])).digest('hex');
-          const insert = state.prepare("INSERT OR IGNORE INTO outbox VALUES(?,?,?,?,'unknown',NULL)");
-          if (!insert.run(key,row.id,target,action).changes) continue;
+          // Keep the cursor before the reserved event until it is accepted or safely released.
+          insert.run(key,row.id,target,action);
           result = {requestKey:key,event:{id:row.id,type:row.type,platform:row.platform,
             occurredAt:original.occurredAt,receivedAt:row.receivedAt}};
           break;
         }
+        if (cursor !== epoch.cursor) {
+          state.prepare('UPDATE epochs SET cursor=? WHERE generation=?').run(cursor, generation);
+        }
       }
-    } else throw Error('unknown operation');
+    } else throw new WorkerError('INVALID_REQUEST');
     state.exec('COMMIT');
+    for (let i = 0; i < skipped; i++) {
+      report({code:'EVENT_SKIPPED',phase:'claim',attempt:1,nextRetryMs:5000,permanent:false});
+    }
     return result;
   } finally {
     ops?.close();
@@ -88,18 +188,30 @@ function operate(directory, method, params, clock = Date.now) {
   }
 }
 
-module.exports = {operate};
+function handleRequest(directory, line) {
+  let id = null;
+  let method = 'unknown';
+  try {
+    const request = JSON.parse(line);
+    id = request.id;
+    if (!['report', 'claim', 'accept', 'release'].includes(request.method)) throw new WorkerError('INVALID_REQUEST');
+    method = request.method;
+    const result = method === 'report' ? report(request.params) : operate(directory, method, request.params);
+    return {jsonrpc: '2.0', id, result};
+  } catch (error) {
+    const code = error instanceof WorkerError ? error.code :
+      method !== 'report' && method !== 'unknown' ? 'SQLITE_ERROR' : 'INVALID_REQUEST';
+    log({code, phase: method});
+    return {jsonrpc: '2.0', id, error: {
+      code: -32000, message: 'community consumer operation failed', data: {code}
+    }};
+  }
+}
+
+module.exports = {operate, handleRequest};
 if (require.main === module) {
   const directory = path.join(os.homedir(), '.config', 'maitian-community');
   require('node:readline').createInterface({input:process.stdin}).on('line', line => {
-    let id = null, response;
-    try {
-      const request = JSON.parse(line);
-      id = request.id;
-      response = {result:operate(directory, request.method, request.params)};
-    } catch {
-      response = {error:{code:-32000,message:'community consumer operation failed'}};
-    }
-    process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,...response}) + '\n');
+    process.stdout.write(JSON.stringify(handleRequest(directory, line)) + '\n');
   });
 }
