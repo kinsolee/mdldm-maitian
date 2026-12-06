@@ -1,0 +1,70 @@
+:root {
+  --bg: var(--panel-bg, var(--surface, #f7f7f5));
+  --card: var(--surface-elevated, #ffffff);
+  --fg: var(--text-primary, #262626);
+  --muted: var(--text-secondary, #7a7a76);
+  --line: var(--border-default, #d7d7d4);
+  --hover: var(--surface-chip, #e5e5e5);
+  --accent: var(--accent-cta-bg, #262626);
+  --accent-fg: var(--accent-pure-cta-fg, #ffffff);
+  --danger: var(--error-fg, #d14343);
+  --ok: #2f9e5b;
+  --warn: #b7791f;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+/* 主视图开壁纸时宿主把 html/body 底色设成透明；工具条自己用主题表面色，字才压得住壁纸 */
+body { margin: 0; display: flex; flex-direction: column; background: var(--bg); color: var(--fg); font: 13px/1.55 system-ui, -apple-system, "Segoe UI", "PingFang SC", sans-serif; }
+code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--hover); padding: 1px 5px; border-radius: 6px; }
+button { font: inherit; color: inherit; cursor: pointer; border-radius: 9999px; border: 1px solid var(--line); background: var(--card); padding: 4px 12px; white-space: nowrap; }
+button:hover { background: var(--hover); }
+button.ghost { background: transparent; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+button.small { padding: 2px 10px; font-size: 12px; }
+button.icon { width: 28px; height: 28px; padding: 0; line-height: 1; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+
+/* 工具条 */
+.bar { flex: none; display: flex; align-items: center; gap: 10px; height: 46px; padding: 0 12px 0 14px; border-bottom: 1px solid var(--line); background: var(--bg); }
+.logo { flex: none; border-radius: 5px; display: block; }
+.title { flex: none; margin: 0; font-size: 14px; font-weight: 600; }
+.status { flex: none; display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.dot.ok { background: var(--ok); }
+.dot.bad { background: var(--danger); }
+.dot.wait { background: var(--warn); }
+.link { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; overflow: hidden; }
+.chip { flex: none; display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 1px 8px; border-radius: 9999px; border: 1px solid var(--line); font-size: 12px; color: var(--muted); background: var(--card); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chip.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+.chip.bad { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+.chip.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
+.acts { flex: none; display: flex; align-items: center; gap: 4px; }
+
+/* 提示条 */
+.notice { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 14px 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+.notice-body { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.notice-body .muted { word-break: break-all; }
+.notice-acts { flex: none; display: flex; gap: 6px; }
+
+/* 装麦田网页的区域 */
+.frame-wrap { flex: 1 1 auto; min-height: 0; position: relative; }
+iframe { display: block; width: 100%; height: 100%; border: 0; background: #f5f5f7; }
+.loading, .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); background: var(--bg); }
+
+/* 设置 */
+dialog { width: min(520px, calc(100vw - 32px)); border: 1px solid var(--line); border-radius: 14px; padding: 0; background: var(--card); color: var(--fg); }
+dialog::backdrop { background: rgba(0, 0, 0, .35); }
+.dialog { margin: 0; padding: 18px 18px 16px; }
+.dialog h3 { margin: 0 0 6px; font-size: 15px; }
+.dialog p { margin: 0 0 10px; }
+.dialog input { width: 100%; font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
+.dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+.toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); max-width: calc(100vw - 32px); padding: 8px 14px; border-radius: 9999px; border: 1px solid var(--line); background: var(--card); color: var(--fg); box-shadow: 0 6px 24px rgba(0, 0, 0, .12); }
+
+@media (max-width: 720px) {
+  #open { display: none; }
+  .chip.opt { display: none; }
+}

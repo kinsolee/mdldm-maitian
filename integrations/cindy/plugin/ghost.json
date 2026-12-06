@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 3,
+  "minCindyVersion": "0.1.144",
+  "id": "maitian",
+  "name": "麦田",
+  "description": "在 Cindy 左侧导航里打开本机的麦田工作台：大屏、流量、日历、档案、作品、算力，工具条上带着 Cindy 接入链路的状态。",
+  "version": "0.1.0",
+  "entry": "main.js",
+  "icon": "assets/icon.png",
+  "mainView": {
+    "title": "麦田",
+    "icon": "chart-column",
+    "preferredIcon": "podcast",
+    "html": "main-view.html"
+  },
+  "preview": {
+    "hosts": [
+      "127.0.0.1"
+    ]
+  },
+  "node": {
+    "entry": "node/worker.cjs",
+    "protocol": "json-rpc-stdio",
+    "lifecycle": "on-demand",
+    "idleTimeoutSeconds": 300
+  }
+}

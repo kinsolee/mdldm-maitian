@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>麦田</title>
+  <link rel="stylesheet" href="main-view.css">
+</head>
+<body>
+  <header class="bar">
+    <img class="logo" src="assets/icon.png" width="22" height="22" alt="">
+    <h1 id="title" class="title">麦田</h1>
+    <span id="status" class="status" role="status"><i id="dot" class="dot"></i><span id="status-text">连接中…</span></span>
+    <div id="link" class="link" aria-label="Cindy 接入链路"></div>
+    <div class="acts">
+      <button id="reload" class="ghost" type="button">刷新</button>
+      <button id="open" class="ghost" type="button" title="在 Cindy 右侧栏的浏览器里打开麦田，可以单独弹出成窗口">在侧栏浏览器打开</button>
+      <button id="gear" class="ghost icon" type="button" aria-label="设置" title="设置：麦田检出目录">⚙</button>
+    </div>
+  </header>
+
+  <div id="notice" class="notice" hidden>
+    <div class="notice-body">
+      <b id="notice-title"></b>
+      <span id="notice-detail" class="muted"></span>
+    </div>
+    <div class="notice-acts">
+      <button id="notice-retry" class="ghost small" type="button">重试</button>
+      <button id="notice-settings" class="ghost small" type="button">设置检出目录</button>
+    </div>
+  </div>
+
+  <div class="frame-wrap">
+    <iframe id="frame" title="麦田工作台" hidden></iframe>
+    <div id="loading" class="loading" hidden>正在打开麦田…</div>
+    <div id="empty" class="empty" hidden>麦田工作台会显示在这里</div>
+  </div>
+
+  <dialog id="settings">
+    <form method="dialog" class="dialog">
+      <h3>麦田检出目录</h3>
+      <p class="muted">插件从这里读 <code>config.json</code>，拿到麦田网页的端口和访问口令。留空用默认位置。</p>
+      <input id="dir" type="text" spellcheck="false" autocomplete="off" aria-label="麦田检出目录">
+      <p id="dir-default" class="muted small"></p>
+      <div class="actions">
+        <button value="cancel" class="ghost" type="submit">取消</button>
+        <button id="save" value="default" class="primary" type="button">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script src="main-view.js"></script>
+</body>
+</html>
