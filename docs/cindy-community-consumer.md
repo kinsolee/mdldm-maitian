@@ -7,7 +7,7 @@
 1. 在运行 Cindy Desktop 的电脑核对宿主版本。插件要求 Cindy 0.1.160 或更新版本、支持 `node:sqlite` 的随包 Node worker，以及发布 `maitian.interaction` 的插件事件权限。
 2. 在本机私有目录 `~/.config/maitian-community/`（0700）使用 `sources.json` 配置两个绝对文件路径，例如 `{"inbox":"/path/to/cindy/inbox.db","ops":"/path/to/maitian/ops.db"}`。两者指向同一部署的 Cindy inbox 和麦田事件库。worker 以只读方式打开两库，仅读取事件 ID、麦田查阅 ID、类型、平台、来源和时间。独立账本 `outbox.sqlite` 存在这个目录中，记录切换水位和发件状态。保留目录和账本，避免用较早备份覆盖运行状态。
 3. 在仓库根目录执行 `node scripts/stage-community-consumer.mjs NEW_DIRECTORY CUTOVER_ISO8601`。第一个参数是尚不存在的输出目录，第二个参数是实际切换时间，须为带时区的 ISO 8601 字符串且不得晚于当前时间，例如 `2026-12-06T14:00:00+08:00`。脚本生成启用标识，只替换暂存副本中 `activation` 和 `cutover` 两行。用 Cindy Forge 打包暂存目录。合并后重装需要另行批准，权限变化会在 Cindy 中弹出确认。
-4. 获准后，在 Cindy 新建一条自动化，绑定已有社群主任务。触发方式只选「事件」，来源选「麦田社群消费者」，事件选「麦田新互动」`maitian.interaction`。保留全部互动时，将平台和互动类型条件留空。新建自动化需要另行批准。社群任务按事件 ID 去重，做内部记录或生成回复草稿，外发仍需用户批准。
+4. 获准后，在 Cindy 新建一条自动化，绑定已有社群主任务。触发方式只选「事件」，唯一来源选「麦田社群消费者」，事件选「麦田新互动」`maitian.interaction`。所有筛选条件留空。新建自动化需要另行批准。社群任务用完整麦田事件 ID 去重，做内部记录或生成回复草稿，外发仍需用户批准。
 5. 上线后，先在主日志看到 `STARTED`，再从自动化运行记录核对一条实际互动的完整麦田事件 ID。可用 `sqlite3 -readonly ~/.config/maitian-community/outbox.sqlite 'SELECT status,count(*) FROM outbox GROUP BY status'` 核对账本状态。正常重启沿用当前安装包和账本。
 
 ## 投递流程
@@ -26,9 +26,12 @@
 
 两个查阅 ID 都随事件发送。缺失或超过 200 个 UTF-16 代码单元的值使用空字符串。超长时记录 `LOOKUP_ID_TOO_LONG`，避免用截断的 ID 查错对象。社群任务可用只读 MCP 查全文。正文、用户名、Cindy 任务会话 ID 和文件路径留在来源系统中。
 
-- `ok:true` 且 `accepted >= 1` 或 `duplicate:true` 时，将预留核销为 `accepted`。这表示宿主已入队或确认已收到该事件，业务处理状态以自动化运行记录为准。
-- `ok:true` 且 `accepted:0`、未确认重复时，释放预留，把事件放回待取件位置并退避重试。自动化暂停、没有订阅或筛选条件排除该事件时，可能收到这个回执。后续事件会在当前事件之后等待。
-- 发布失败、抛错或超时时，保留 `unknown` 预留，下一轮用同一事件 ID 重发。Cindy 的去重窗口为 24 小时，预留超过 20 小时则停止自动消费，等待人工核对。升级旧账本时，缺少可信创建时间的未知预留也交由人工核对。
+- 宿主返回 `ok:true` 且 `accepted >= 1` 时，将预留核销为 `accepted`。上一轮发布结果不明，重新领取 `unknown` 预留后收到 `duplicate:true`，也核销为 `accepted`。社群的实际处理情况以自动化运行记录为准。
+- 宿主返回 `ok:true`、`accepted:0` 和 `duplicate:false` 时，将事件记为终态 `not_accepted`。首次领取时收到未确认入队的重复回执也记为 `not_accepted`。宿主可能为忽略的事件保留收据。自动化暂停、熔断、达到运行次数上限或筛选排除时，已领取且收到零入队回执的事件采用此终态。记录 `NOT_ACCEPTED` 后继续取件，终态事件不再补发。
+- 完整事件 ID 超过 256 个 UTF-16 代码单元时，将事件记为终态 `unpublishable`，在账本保留完整 ID，日志仅记 `EVENT_ID_TOO_LONG`，继续取件。
+- 发布失败、抛错或超时时，保留 `unknown` 预留，下一轮用同一事件 ID 重发。预留超过 20 小时则停止自动消费，等待人工核对。升级旧账本时，缺少可信创建时间的未知预留也交由人工核对。
+
+Cindy 的去重依赖宿主收据。每条自动化最多保留最近 2,000 条收据，单条收据最多保留 24 小时。单独使用本插件作为事件来源可避免其他来源挤占收据。若原收据已被清理，重发可能让社群收到同一条事件两次，社群须按完整麦田事件 ID 去重。
 
 ## 麦田侧回执（ack_event）
 
@@ -44,15 +47,16 @@
 
 ## 日志和重试
 
-在 Cindy 主日志搜索 `[maitian-community]`，Node worker 写入 stderr 的行归为 `ghost node stderr`。故障报告包含类别码、阶段、连续失败次数、下次重试延迟（毫秒）和是否永久停止。永久停止的延迟为 `null`。日志请求超过 5 秒或无法写入时，页面控制台记录类别和阶段，主循环按原结果继续。
+在 Cindy 主日志搜索 `[maitian-community]`，Node worker 写入 stderr 的行归为 `ghost node stderr`。故障报告包含类别码、阶段、连续失败次数、下次重试延迟（毫秒）和是否永久停止。永久停止的延迟为 `null`，插件向宿主报告 `error`。恢复运行时，插件重新报告 `listening`。日志请求超过 5 秒或无法写入时，页面控制台记录类别和阶段，主循环按原结果继续。
 
 | 类别码 | 处理 |
 | --- | --- |
 | `MISSING_CAPABILITY` | 宿主能力未就绪，退避重试 |
 | `NO_SUBSCRIPTION` | 首次确认没有订阅时记录进度。当订阅恢复后，下一轮继续取件 |
 | `PUBLISH_FAILED`、`PUBLISH_TIMEOUT` | 发布未取得有效回执或 30 秒超时，保留预留，退避后用同一事件 ID 重试 |
-| `NOT_ACCEPTED` | 宿主确认本次有零个自动化入队，且未确认重复。释放预留，再退避重试 |
-| `LEDGER_TIMEOUT` | `phase=claim/accept/release` 表示相应账本操作 15 秒未返回，退避后以账本状态为准。若仍为 `unknown`，在有效期内重发同一事件。 `phase=report` 的日志调用超时只出现在页面控制台 |
+| `NOT_ACCEPTED` | 宿主回执无法确认入队，记为终态 `not_accepted`，继续取件 |
+| `EVENT_ID_TOO_LONG` | 事件 ID 超过宿主长度上限，记为终态 `unpublishable`，继续取件 |
+| `LEDGER_TIMEOUT` | `phase=claim/accept/finish` 表示相应账本操作 15 秒未返回，退避后以账本状态为准。`phase=report` 的日志调用超时只出现在页面控制台 |
 | `LEDGER_UNAVAILABLE`、`UNEXPECTED_FAILURE` | 账本接口或其他运行错误，退避重试 |
 | `PREVIOUS_DELIVERY_STALE` | 未知预留超过 20 小时，或缺少可信创建时间，永久停止并等待人工核对 |
 | `EVENT_SKIPPED` | 任一时间超前超过 10 分钟，或入箱超过 10 分钟且仍缺来源记录或时间仍超前，跳过该行并继续轮询 |
@@ -73,6 +77,6 @@
 ## 暂停、回滚与人工处置
 
 - 暂停自动化可以停止新的任务触发。停用插件可以停止新的事件发布。已经交给 Cindy 的输入仍需在自动化队列和运行记录中核对。保留切换水位、发件账和切换时刻，恢复运行时继续沿用同一账本。
-- 持续出现 `NOT_ACCEPTED` 时，核对自动化是否启用、是否选择了该插件的 `maitian.interaction`，以及筛选条件是否覆盖当前事件。确认订阅恢复后，等待下一轮重试。
+- 持续出现 `NOT_ACCEPTED` 时，核对自动化是否启用、是否遇到熔断或运行次数上限，以及是否只选择该插件的 `maitian.interaction` 并清空所有筛选条件。订阅恢复后，后续事件继续投递，账本里已有的 `not_accepted` 保持终态。
 - 遇到 `PREVIOUS_DELIVERY_STALE`，先只读查看独立账本中的 `unknown` 条目，用完整麦田事件 ID 在 Cindy 自动化的队列、运行记录和社群主任务中核对。升级前由旧版插件留下的预留，还要对照旧投递渠道的记录。
 - 确认已入队或已处理后，由维护者获批将该预留核销为 `accepted`。确认从未入队时，由维护者决定是否补投，获批后处置对应预留。证据不足时保留预留并暂停消费。人工处置完成后重启同一安装包，从保存的水位继续。

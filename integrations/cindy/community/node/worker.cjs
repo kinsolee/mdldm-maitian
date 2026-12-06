@@ -22,10 +22,9 @@ const reportPhases = new Map([
   ['MISSING_CAPABILITY', ['startup']],
   ['PUBLISH_TIMEOUT', ['publish']],
   ['PUBLISH_FAILED', ['publish']],
-  ['NOT_ACCEPTED', ['publish']],
-  ['LEDGER_TIMEOUT', ['claim', 'accept', 'release']],
-  ['LEDGER_UNAVAILABLE', ['claim', 'accept', 'release']],
-  ['LEDGER_INVALID', ['claim', 'accept', 'release']],
+  ['LEDGER_TIMEOUT', ['claim', 'accept', 'finish']],
+  ['LEDGER_UNAVAILABLE', ['claim', 'accept', 'finish']],
+  ['LEDGER_INVALID', ['claim', 'accept', 'finish']],
   ['CUTOVER_INVALID', ['claim']],
   ['CUTOVER_MISMATCH', ['claim']],
   ['GENERATION_REUSED', ['claim']],
@@ -63,7 +62,7 @@ function progress(params) {
     log({code, version});
   } else if (code === 'CLAIMED' && ['baseline', 'idle', 'selected'].includes(status) && fieldCount === 2) {
     log({code, status});
-  } else if (['NO_SUBSCRIPTION', 'LOOKUP_ID_TOO_LONG', 'PUBLISHED', 'ACCEPTED'].includes(code) && fieldCount === 1) {
+  } else if (['NO_SUBSCRIPTION', 'LOOKUP_ID_TOO_LONG', 'NOT_ACCEPTED', 'EVENT_ID_TOO_LONG', 'PUBLISHED', 'ACCEPTED'].includes(code) && fieldCount === 1) {
     log({code});
   } else {
     throw new WorkerError('INVALID_REPORT');
@@ -107,16 +106,16 @@ function operate(directory, method, params, clock = Date.now) {
     }
     let result;
     let skipped = 0;
-    if (method === 'accept') {
-      if (state.prepare("UPDATE outbox SET status='accepted' WHERE requestKey=? AND status='unknown'")
-          .run(params.requestKey).changes !== 1) throw new WorkerError('LEDGER_INVALID');
-      result = {status:'accepted'};
-    } else if (method === 'release') {
-      if (params?.code !== 'NOT_ACCEPTED' ||
-          typeof params.requestKey !== 'string' ||
-          state.prepare("DELETE FROM outbox WHERE requestKey=? AND status='unknown'")
-            .run(params.requestKey).changes !== 1) throw new WorkerError('LEDGER_INVALID');
-      result = {status:'released'};
+    if (method === 'accept' || method === 'finish') {
+      const status = method === 'accept' ? 'accepted' : params?.status;
+      if ((method === 'finish' && !['not_accepted', 'unpublishable'].includes(status)) ||
+          typeof params?.requestKey !== 'string') throw new WorkerError('LEDGER_INVALID');
+      const {requestKey} = params;
+      const updated = state.prepare("UPDATE outbox SET status=? WHERE requestKey=? AND status='unknown'")
+        .run(status, requestKey).changes;
+      if (updated !== 1 && state.prepare('SELECT status FROM outbox WHERE requestKey=?')
+          .get(requestKey)?.status !== status) throw new WorkerError('LEDGER_INVALID');
+      result = {status};
     } else if (method === 'claim') {
       inbox = new DatabaseSync(config.inbox, {readOnly:true});
       ops = new DatabaseSync(config.ops, {readOnly:true});
@@ -181,7 +180,7 @@ function retryReservation(pending, inbox, ops, now) {
   const row = inbox.prepare('SELECT id,type,platform,receivedAt,subjectId,conversationId FROM events WHERE id=?').get(pending.eventId);
   const original = ops.prepare('SELECT type,platformCode,occurredAt FROM events WHERE id=?').get(pending.eventId);
   if (!row || !original) throw new WorkerError('SOURCES_UNAVAILABLE');
-  return selected(pending.requestKey, row, original);
+  return {...selected(pending.requestKey, row, original), retry:true};
 }
 
 function claimNext(state, inbox, ops, epoch, clock) {
@@ -220,7 +219,7 @@ function claimNext(state, inbox, ops, epoch, clock) {
       continue;
     }
     const key = createHash('sha256').update(JSON.stringify([target,row.id,action])).digest('hex');
-    // Keep the cursor before the reserved event until it is accepted or safely released.
+    // Keep the cursor before the reserved event until it reaches a terminal outcome.
     insert.run(key,row.id,target,action,now);
     result = selected(key, row, original);
     break;
@@ -237,14 +236,14 @@ function handleRequest(directory, line) {
   try {
     const request = JSON.parse(line);
     id = request.id;
-    if (!['progress', 'report', 'claim', 'accept', 'release'].includes(request.method)) throw new WorkerError('INVALID_REQUEST');
+    if (!['progress', 'report', 'claim', 'accept', 'finish'].includes(request.method)) throw new WorkerError('INVALID_REQUEST');
     method = request.method;
     const result = method === 'progress' ? progress(request.params) :
       method === 'report' ? report(request.params) : operate(directory, method, request.params);
     return {jsonrpc: '2.0', id, result};
   } catch (error) {
     const code = error instanceof WorkerError ? error.code :
-      ['claim', 'accept', 'release'].includes(method) ? 'SQLITE_ERROR' : 'INVALID_REQUEST';
+      ['claim', 'accept', 'finish'].includes(method) ? 'SQLITE_ERROR' : 'INVALID_REQUEST';
     log({code, phase: method});
     return {jsonrpc: '2.0', id, error: {
       code: -32000, message: 'community consumer operation failed', data: {code}
