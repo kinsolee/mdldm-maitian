@@ -11,7 +11,7 @@ import {fileURLToPath} from 'node:url';
 import worker from '../integrations/cindy/community/node/worker.cjs';
 
 const main = fs.readFileSync(new URL('../integrations/cindy/community/main.js', import.meta.url),'utf8');
-const {consume, startConsumer} = vm.runInNewContext(main + '\n({consume, startConsumer})');
+const {consume, startConsumer} = vm.runInNewContext(main + '\n({consume, startConsumer})', {setTimeout, clearTimeout});
 const target = 'bot_1796470231848_1jq943';
 const cutoff = Date.UTC(2026,11,1);
 const iso = n => new Date(cutoff+n).toISOString();
@@ -238,13 +238,16 @@ test('send rejection retries claim and then stops at the durable unknown without
 test('report transport failures still retry and only print the classified error', async () => {
   const messages = [];
   const start = vm.runInNewContext(main + '\nstartConsumer', {
+    setTimeout, clearTimeout,
+
     console: {error: (...args) => messages.push(args.join(' '))},
   });
   const host = fakeHost();
   host.node.request = async () => { throw Error('private RPC error'); };
   const timer = fakeTimer();
   await start(() => host, 'first', 'canonical', cutover, timer.schedule);
-  assert.deepEqual(messages, ['[maitian-community] LEDGER_UNAVAILABLE claim']);
+  assert.deepEqual(messages, ['[maitian-community] STARTED progress',
+    '[maitian-community] RESOLVED progress', '[maitian-community] LEDGER_UNAVAILABLE claim']);
   assert.equal(timer.pending[0].delay, 5000);
 });
 
@@ -259,6 +262,7 @@ test('report RPC rejects extra fields and arbitrary strings and never opens the 
     {...safe, detail:'private string'},
     {...safe, code:'private string'},
     {...safe, phase:'private string'},
+    {...safe, code:'LEDGER_TIMEOUT', phase:'report'},
     {...safe, attempt:'private string'},
   ]) {
     assert.equal(rpc('report',params).error.data.code,'INVALID_REPORT');
@@ -463,7 +467,7 @@ test('mismatched and duplicate accept keys permanently stop scheduling', async t
     const timer = fakeTimer();
     const report = host.node.request;
     host.node.request = async ({method,params}) => {
-      if (method === 'report') return report({method,params});
+      if (method === 'report' || method === 'progress') return report({method,params});
       if (method === 'accept' && kind === 'duplicate') worker.operate(dir,method,params);
       if (method === 'accept' && kind === 'mismatched') params = {...params,requestKey:'other'};
       const reply = worker.handleRequest(dir,JSON.stringify({id:1,method,params}));
@@ -498,7 +502,7 @@ test('only confirmed non-delivery releases a reservation and TASK_BUSY retries t
     const request = host.node.request;
     const releases = [];
     host.node.request = async args => {
-      if (args.method === 'report') return request(args);
+      if (args.method === 'report' || args.method === 'progress') return request(args);
       if (args.method === 'release') releases.push({...args.params});
       return {ok:true,result:worker.operate(dir,args.method,args.params,() => cutoff+5)};
     };
@@ -554,7 +558,7 @@ test('reactivating an older generation produces a permanent error without replac
   const host = fakeHost();
   const request = host.node.request;
   host.node.request = async args => {
-    if (args.method === 'report') return request(args);
+    if (args.method === 'report' || args.method === 'progress') return request(args);
     const result = worker.handleRequest(dir,JSON.stringify({id:1,...args}));
     return {ok:false,errorCode:'PROTOCOL_ERROR',data:result.error.data};
   };
@@ -592,4 +596,304 @@ test('a timestamp one minute ahead remains pending until the clock catches up', 
   assert.equal(run(2).status,'idle');
   assert.equal(run(60001).status,'idle');
   assert.equal(run(60002).event.id,'slightly-future');
+});
+
+const fastTimeouts = {resolve: 5, send: 5, ledger: 5, report: 5};
+const neverSettles = () => new Promise(() => {});
+
+test('resolve and claim timeouts retry with increasing delays', async () => {
+  for (const phase of ['resolve', 'claim']) {
+    const host = fakeHost();
+    const request = host.node.request;
+    const timer = fakeTimer();
+    let claims = 0;
+    host.node.request = args => {
+      if (args.method !== 'claim') return request(args);
+      claims++;
+      return neverSettles();
+    };
+    if (phase === 'resolve') host.targets.resolve = neverSettles;
+    host.targets.send = () => assert.fail('unexpected send');
+    await startConsumer(() => host, 'first', 'canonical', cutover, timer.schedule, fastTimeouts);
+    await timer.run(5000);
+    const code = phase === 'resolve' ? 'RESOLVE_TIMEOUT' : 'LEDGER_TIMEOUT';
+    assert.deepEqual(host.reports, [5000, 10000].map((nextRetryMs, index) => ({
+      code, phase, attempt: index + 1, nextRetryMs, permanent: false,
+    })));
+    assert.equal(claims, phase === 'claim' ? 2 : 0);
+    assert.equal(timer.pending[0].delay, 10000);
+  }
+});
+
+test('send, accept and release timeouts preserve an unknown reservation and never send it twice', async t => {
+  for (const phase of ['send', 'accept', 'release']) {
+    const {dir,add,run} = fixture(t);
+    run(0);
+    add('event');
+    const host = fakeHost();
+    const timer = fakeTimer();
+    const request = host.node.request;
+    const ledgerCalls = [];
+    let sends = 0;
+    host.node.request = async args => {
+      const {method, params} = args;
+      if (method === 'report' || method === 'progress') return request(args);
+      ledgerCalls.push(method);
+      if (method === phase) return neverSettles();
+      return {ok:true,result:worker.operate(dir,method,params,() => cutoff+5)};
+    };
+    const send = host.targets.send;
+    host.targets.send = async args => {
+      sends++;
+      if (phase === 'send') return neverSettles();
+      if (phase === 'release') throw Object.assign(Error('private'),{code:'TASK_BUSY'});
+      return send(args);
+    };
+    await startConsumer(() => host,'first','canonical',cutover,timer.schedule,fastTimeouts);
+    assert.equal(run(6).status,'unknown');
+    await timer.run(5000);
+    assert.deepEqual(host.reports, [
+      {code:phase === 'send' ? 'SEND_TIMEOUT' : 'LEDGER_TIMEOUT',phase,attempt:1,nextRetryMs:5000,permanent:false},
+      {code:'PREVIOUS_DELIVERY_UNKNOWN',phase:'claim',attempt:2,nextRetryMs:null,permanent:true},
+    ]);
+    assert.deepEqual(ledgerCalls,phase === 'send' ? ['claim','claim'] : ['claim',phase,'claim']);
+    assert.equal(sends,1);
+    assert.deepEqual(timer.pending,[]);
+  }
+});
+
+test('log timeouts fall back to the page console and do not block startup or retry', async () => {
+  const messages = [];
+  const start = vm.runInNewContext(main + '\nstartConsumer', {
+    setTimeout, clearTimeout,
+    console: {error: (...args) => messages.push(args.join(' '))},
+  });
+  const host = fakeHost();
+  const order = [];
+  host.node.request = ({method}) => {
+    order.push(method);
+    return neverSettles();
+  };
+  host.targets.resolve = () => {
+    order.push('resolve');
+    return neverSettles();
+  };
+  const timer = fakeTimer();
+  await start(() => host,'first','canonical',cutover,timer.schedule,fastTimeouts);
+  assert.deepEqual(order,['progress','resolve','report']);
+  assert.deepEqual(messages,[
+    '[maitian-community] LEDGER_TIMEOUT report',
+    '[maitian-community] STARTED progress',
+    '[maitian-community] LEDGER_TIMEOUT report',
+    '[maitian-community] RESOLVE_TIMEOUT resolve',
+  ]);
+  assert.equal(timer.pending[0].delay,5000);
+});
+
+test('progress starts before resolve and suppresses repeated idle claims', async () => {
+  const host = fakeHost();
+  const timer = fakeTimer();
+  const order = [];
+  const claims = [{status:'baseline'}, {status:'idle'}, {status:'idle'},
+    {requestKey:'private-key',event:{id:'private-event'}}, {status:'idle'}, {status:'idle'}];
+  const resolve = host.targets.resolve;
+  const send = host.targets.send;
+  host.targets.resolve = async args => {
+    order.push('resolve');
+    return resolve(args);
+  };
+  host.targets.send = async args => {
+    order.push('send');
+    return send(args);
+  };
+  let claimFails = false;
+  host.node.request = async ({method,params}) => {
+    if (method === 'progress') order.push({...params});
+    else order.push(method);
+    if (method === 'claim' && claimFails) return {ok:false};
+    return {ok:true,result:method === 'claim' ? claims.shift() : {status:'ok'}};
+  };
+  await startConsumer(() => host,'first','canonical',cutover,timer.schedule,fastTimeouts);
+  for (let i = 0; i < 5; i++) await timer.run(5000);
+  const resolved = {code:'RESOLVED'};
+  const idle = {code:'CLAIMED',status:'idle'};
+  assert.deepEqual(order,[
+    {code:'STARTED',version:'0.1.2'}, 'resolve', resolved, 'claim', {code:'CLAIMED',status:'baseline'},
+    'resolve', 'claim', idle,
+    'resolve', 'claim',
+    'resolve', 'claim', {code:'CLAIMED',status:'selected'},
+    'send', {code:'SENT'}, 'accept', {code:'ACCEPTED'},
+    'resolve', 'claim', idle,
+    'resolve', 'claim',
+  ]);
+  order.length = 0;
+  host.targets.resolve = () => { throw Error('temporary failure'); };
+  await timer.run(5000);
+  host.targets.resolve = resolve;
+  claims.push({status:'idle'}, {status:'idle'});
+  await timer.run(5000);
+  await timer.run(5000);
+  assert.deepEqual(order,['report', resolved, 'claim', idle, 'claim']);
+  order.length = 0;
+  claimFails = true;
+  await timer.run(5000);
+  claimFails = false;
+  claims.push({status:'idle'}, {status:'idle'});
+  await timer.run(5000);
+  await timer.run(5000);
+  assert.deepEqual(order,['claim', 'report', resolved, 'claim', idle, 'claim']);
+});
+
+test('progress RPC accepts only whitelisted fields and never opens the ledger', t => {
+  const {dir} = fixture(t);
+  const stderr = t.mock.method(process.stderr,'write',() => true);
+  const rpc = params => worker.handleRequest(dir,JSON.stringify({id:1,method:'progress',params}));
+  for (const params of [
+    {code:'STARTED',version:'10.20.300'}, {code:'RESOLVED'}, {code:'SENT'}, {code:'ACCEPTED'},
+    ...['baseline','idle','selected'].map(status => ({code:'CLAIMED',status})),
+  ]) {
+    assert.deepEqual(rpc(params).result,{status:'reported'});
+    assert.equal(stderr.mock.calls.at(-1).arguments[0],'[maitian-community] '+JSON.stringify(params)+'\n');
+  }
+  for (const params of [
+    {code:'STARTED',version:'private'}, {code:'STARTED',version:'0000000000000000000.1.2'},
+    {code:'CLAIMED',status:'unknown'},
+    {code:'SENT',requestKey:'private'}, {code:'private'}, {code:'STARTED'},
+  ]) assert.equal(rpc(params).error.data.code,'INVALID_REPORT');
+  assert.equal(fs.existsSync(path.join(dir,'outbox.sqlite')),false);
+});
+
+test('a committed release with a late reply stops rejected delivery and retries busy delivery with the original key', async t => {
+  for (const rejection of ['DELIVERY_REJECTED', 'TASK_BUSY']) {
+    const {dir,add,run} = fixture(t);
+    run(0);
+    add('event');
+    const host = fakeHost();
+    const timer = fakeTimer();
+    const request = host.node.request;
+    const reply = Promise.withResolvers();
+    const keys = [];
+    let released;
+    host.node.request = async args => {
+      const {method, params} = args;
+      if (method === 'report' || method === 'progress') return request(args);
+      const result = worker.operate(dir,method,params,() => cutoff+5);
+      if (method === 'release') {
+        released = result;
+        await reply.promise;
+      }
+      return {ok:true,result};
+    };
+    const send = host.targets.send;
+    host.targets.send = async args => {
+      keys.push(args.requestKey);
+      if (keys.length === 1) throw Object.assign(Error('private'),{code:rejection});
+      return send(args);
+    };
+    await startConsumer(() => host,'first','canonical',cutover,timer.schedule,fastTimeouts);
+    assert.equal(released?.status,'released');
+    const permanent = rejection === 'DELIVERY_REJECTED';
+    assert.deepEqual(host.reports,[{
+      code:'LEDGER_TIMEOUT',phase:'release',attempt:1,nextRetryMs:permanent ? null : 5000,permanent,
+    }]);
+    reply.resolve();
+    if (permanent) {
+      assert.deepEqual(timer.pending,[]);
+      assert.equal(keys.length,1);
+    } else {
+      await timer.run(5000);
+      assert.deepEqual(keys,[keys[0],keys[0]]);
+      assert.equal(run(6).status,'idle');
+    }
+  }
+});
+
+test('STARTED reports the manifest version when the host appears after the first tick', async () => {
+  const manifest = JSON.parse(fs.readFileSync(new URL('../integrations/cindy/community/ghost.json',import.meta.url)));
+  const start = vm.runInNewContext(main + '\nstartConsumer', {
+    setTimeout, clearTimeout, console:{error(){}},
+  });
+  let host;
+  const timer = fakeTimer();
+  await start(() => host,'first','canonical',cutover,timer.schedule,fastTimeouts);
+  host = fakeHost();
+  const order = [];
+  const resolve = host.targets.resolve;
+  const request = host.node.request;
+  host.targets.resolve = args => {
+    order.push('resolve');
+    return resolve(args);
+  };
+  host.node.request = args => {
+    if (args.method === 'progress') order.push({...args.params});
+    return request(args);
+  };
+  await timer.run(5000);
+  assert.deepEqual(order,[
+    {code:'STARTED',version:manifest.version}, 'resolve', {code:'RESOLVED'}, {code:'CLAIMED',status:'idle'},
+  ]);
+});
+
+test('a claim that commits before timing out remains unknown and never reaches send', async t => {
+  const {dir,add,run} = fixture(t);
+  run(0);
+  add('event');
+  const host = fakeHost();
+  const timer = fakeTimer();
+  const request = host.node.request;
+  const reply = Promise.withResolvers();
+  let reservation;
+  let sends = 0;
+  host.targets.send = () => { sends++; };
+  host.node.request = async args => {
+    if (args.method !== 'claim') return request(args);
+    const result = worker.operate(dir,args.method,args.params,() => cutoff+5);
+    if (result.requestKey) {
+      reservation = result.requestKey;
+      await reply.promise;
+    }
+    return {ok:true,result};
+  };
+  await startConsumer(() => host,'first','canonical',cutover,timer.schedule,fastTimeouts);
+  assert.ok(reservation);
+  assert.equal(run(5).status,'unknown');
+  await timer.run(5000);
+  reply.resolve();
+  assert.deepEqual(host.reports,[
+    {code:'LEDGER_TIMEOUT',phase:'claim',attempt:1,nextRetryMs:5000,permanent:false},
+    {code:'PREVIOUS_DELIVERY_UNKNOWN',phase:'claim',attempt:2,nextRetryMs:null,permanent:true},
+  ]);
+  assert.equal(sends,0);
+  assert.deepEqual(timer.pending,[]);
+});
+
+test('a late successful send leaves the reservation unknown and never sends the key twice', async t => {
+  const {dir,add,run} = fixture(t);
+  run(0);
+  add('event');
+  const host = fakeHost();
+  const timer = fakeTimer();
+  const request = host.node.request;
+  const reply = Promise.withResolvers();
+  const keys = [];
+  const ledgerCalls = [];
+  host.targets.send = args => {
+    keys.push(args.requestKey);
+    return reply.promise;
+  };
+  host.node.request = async args => {
+    if (args.method === 'report' || args.method === 'progress') return request(args);
+    ledgerCalls.push(args.method);
+    return {ok:true,result:worker.operate(dir,args.method,args.params,() => cutoff+5)};
+  };
+  await startConsumer(() => host,'first','canonical',cutover,timer.schedule,fastTimeouts);
+  assert.deepEqual(host.reports.map(r => r.code),['SEND_TIMEOUT']);
+  reply.resolve({accepted:true,taskId:'canonical',delivery:'queue'});
+  await timer.run(5000);
+  assert.deepEqual(host.reports.map(r => r.code),['SEND_TIMEOUT','PREVIOUS_DELIVERY_UNKNOWN']);
+  assert.equal(host.reports.at(-1).permanent,true);
+  assert.deepEqual(ledgerCalls,['claim','claim']);
+  assert.equal(keys.length,1);
+  assert.equal(run(5).status,'unknown');
+  assert.deepEqual(timer.pending,[]);
 });
