@@ -10,10 +10,12 @@ import {fileURLToPath} from 'node:url';
 import worker from '../integrations/cindy/community/node/worker.cjs';
 
 const main = fs.readFileSync(new URL('../integrations/cindy/community/main.js', import.meta.url),'utf8');
-const consume = vm.runInNewContext(main + '\nconsume');
+const {consume, startConsumer} = vm.runInNewContext(main + '\n({consume, startConsumer})');
 const target = 'bot_1796470231848_1jq943';
 const cutoff = Date.UTC(2026,11,1);
 const iso = n => new Date(cutoff+n).toISOString();
+
+const cutover = iso(0);
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'maitian-test-'));
@@ -27,7 +29,7 @@ function fixture(t) {
     inbox.prepare("INSERT INTO events VALUES(?,'comment.created','Bili',?,?,?)").run(id,kind,created,received);
     ops.prepare("INSERT OR IGNORE INTO events VALUES(?,'comment.created','Bili',?)").run(id,occurred);
   }
-  const run = (now, generation='first') => worker.operate(dir,'claim',{generation},() => cutoff+now);
+  const run = (now, generation='first') => worker.operate(dir,'claim',{generation,cutover},() => cutoff+now);
   return {dir,inbox,ops,add,run};
 }
 
@@ -36,13 +38,14 @@ test('disabled package and missing or wrong owner never open ledger or send',asy
   vm.runInNewContext(main,{cindy:deny,setTimeout(){throw Error('unexpected timer');}});
   assert.equal(await consume(deny,null,null),'disabled');
   for (const owner of [null,{kind:'task',id:target},{kind:'bot',id:'wrong'}]) {
-    await assert.rejects(consume({targets:{resolve:async()=>owner,send(){assert.fail();}}},'first','task'),/owner/);
+    await assert.rejects(consume({targets:{resolve:async()=>owner,send(){assert.fail();}},
+      node:{request(){assert.fail();}}},'first','task',cutover),/OWNER_MISMATCH/);
   }
 });
 
-test('baseline excludes existing future dates, backfill, missing/late occurrence and ingress; duplicates and restart',async t => {
+test('baseline excludes pre-cutover input, backfill, missing/early occurrence and ingress; duplicates and restart',async t => {
   const {dir,inbox,add,run} = fixture(t);
-  add('pre');
+  add('pre',iso(-1),iso(0));
   assert.equal(run(0).status,'baseline');
   add('late',iso(-1)); add('missing',null); add('ingress',iso(1),iso(0)); add('created',iso(1),iso(2),'push',iso(0));
   add('backfill',iso(1),iso(2),'backfill'); add('new');
@@ -50,7 +53,7 @@ test('baseline excludes existing future dates, backfill, missing/late occurrence
   const host = {targets:{resolve:async()=>({kind:'bot',id:target}),send:async p=>{
     sent=p; return {accepted:true,taskId:'canonical',delivery:'queue'};
   }},node:{request:async ({method,params})=>({ok:true,result:worker.operate(dir,method,params,() => cutoff+5)})}};
-  assert.equal(await consume(host,'first','canonical'),'accepted');
+  assert.equal(await consume(host,'first','canonical',cutover),'accepted');
   assert.match(sent.text,/"id":"new"/);
   assert.equal(sent.target.id,target);
   inbox.prepare('DELETE FROM events WHERE id=?').run('new');
@@ -58,7 +61,7 @@ test('baseline excludes existing future dates, backfill, missing/late occurrence
   assert.equal(run(5).status,'idle');
   add('after',iso(5),iso(6));
   assert.equal(run(7,'second').status,'baseline');
-  assert.equal(run(8,'second').status,'idle');
+  assert.equal(run(8,'second').event.id,'after');
 });
 
 test('baseline identity survives source rebuild with new rowid and post-cutover times', t => {
@@ -88,7 +91,7 @@ test('push committed during scan setup survives; future and historical timestamp
     }
     return all.apply(this, args);
   }, {times:1});
-  const result = worker.operate(dir, 'claim', {generation:'first'}, () => now);
+  const result = worker.operate(dir, 'claim', {generation:'first',cutover}, () => now);
   assert.equal(result.event?.id, 'concurrent-push');
   worker.operate(dir, 'accept', {requestKey:result.requestKey,task:'canonical'});
   assert.equal(run(10).status, 'idle');
@@ -100,8 +103,8 @@ test('competing processes reserve once; crash or missing ACK remains unknown aft
   const modulePath = fileURLToPath(new URL('../integrations/cindy/community/node/worker.cjs',import.meta.url));
   const start = () => new Promise((resolve,reject) => {
     const process = new Worker(`const {workerData:d,parentPort}=require('node:worker_threads');
-      parentPort.postMessage(require(d.modulePath).operate(d.dir,'claim',{generation:'first'},() => d.now));`,
-      {eval:true,workerData:{dir,modulePath,now:cutoff+5}});
+      parentPort.postMessage(require(d.modulePath).operate(d.dir,'claim',{generation:'first',cutover:d.cutover},() => d.now));`,
+      {eval:true,workerData:{dir,modulePath,cutover,now:cutoff+5}});
     process.once('message',resolve); process.once('error',reject);
   });
   const results = await Promise.all([start(),start()]);
@@ -119,8 +122,177 @@ test('unverified and lost host receipts leave a durable hold', async t => {
       sends++; if(failure==='lost') throw Error('lost');
       return {accepted:true,taskId:'unrelated',delivery:'queue'};
     }},node:{request:async({method,params})=>({ok:true,result:worker.operate(dir,method,params,() => cutoff+5)})}};
-    await assert.rejects(consume(host,'first','canonical'));
-    assert.equal(await consume(host,'first','canonical'),'unknown');
+    await assert.rejects(consume(host,'first','canonical',cutover));
+    assert.equal(await consume(host,'first','canonical',cutover),'unknown');
     assert.equal(sends,1);
   }
+});
+
+function fakeHost() {
+  const reports = [];
+  return {
+    reports,
+    targets: {
+      resolve: async () => ({kind: 'bot', id: target}),
+      send: async () => ({accepted: true, taskId: 'canonical', delivery: 'queue'}),
+    },
+    node: {request: async ({method, params}) => {
+      if (method === 'report') reports.push({...params});
+      return {ok: true, result: {status: 'idle'}};
+    }},
+  };
+}
+
+function fakeTimer() {
+  const pending = [];
+  return {
+    pending,
+    schedule: (tick, delay) => pending.push({tick, delay}),
+    run: async delay => {
+      assert.equal(pending.length, 1);
+      const next = pending.shift();
+      assert.equal(next.delay, delay);
+      await next.tick();
+    },
+  };
+}
+
+test('transient failures back off to the cap and success restores the five-second interval', async () => {
+  const host = fakeHost();
+  const timer = fakeTimer();
+  const resolve = host.targets.resolve;
+  host.targets.resolve = async () => { throw Error('private diagnostic text'); };
+  await startConsumer(() => host, 'first', 'canonical', cutover, timer.schedule);
+  const delays = [5000, 10000, 20000, 40000, 80000, 160000, 300000, 300000];
+  for (const delay of delays.slice(0, -1)) await timer.run(delay);
+  assert.deepEqual(host.reports, delays.map((nextRetryMs, index) => ({
+    code: 'RESOLVE_FAILED', phase: 'resolve', attempt: index + 1, nextRetryMs, permanent: false,
+  })));
+  host.targets.resolve = resolve;
+  await timer.run(300000);
+  host.targets.resolve = async () => { throw Error('private diagnostic text'); };
+  await timer.run(5000);
+  assert.equal(host.reports.at(-1).attempt, 1);
+  assert.equal(timer.pending[0].delay, 5000);
+});
+
+test('owner, acceptance, previous delivery and ledger validation errors stop the timer', async () => {
+  const cases = [
+    ['OWNER_MISMATCH', 'resolve', host => { host.targets.resolve = async () => ({kind:'task',id:'other'}); }],
+    ['ACCEPTANCE_UNVERIFIED', 'send', host => {
+      const request = host.node.request;
+      host.node.request = async args => args.method === 'claim'
+        ? {ok:true,result:{requestKey:'key',event:{}}} : request(args);
+      host.targets.send = async () => ({accepted:true,delivery:'queue',taskId:'other'});
+    }],
+    ['PREVIOUS_DELIVERY_UNKNOWN', 'claim', host => {
+      const request = host.node.request;
+      host.node.request = async args => args.method === 'claim'
+        ? {ok:true,result:{status:'unknown'}} : request(args);
+    }],
+    ...['LEDGER_INVALID', 'CUTOVER_INVALID', 'CUTOVER_MISMATCH'].map(code => [code, 'claim', host => {
+      const request = host.node.request;
+      host.node.request = async args => args.method === 'claim'
+        ? {ok:false,errorCode:'PROTOCOL_ERROR',data:{code}} : request(args);
+    }]),
+  ];
+  for (const [code, phase, configure] of cases) {
+    const host = fakeHost();
+    configure(host);
+    const timer = fakeTimer();
+    await startConsumer(() => host, 'first', 'canonical', cutover, timer.schedule);
+    assert.deepEqual(host.reports, [{code, phase, attempt:1, nextRetryMs:null, permanent:true}]);
+    assert.deepEqual(timer.pending, []);
+  }
+});
+
+test('send rejection retries claim and then stops at the durable unknown without sending twice', async t => {
+  const {dir, add, run} = fixture(t);
+  run(0);
+  add('event');
+  const host = fakeHost();
+  const {request} = host.node;
+  host.node.request = async args => args.method === 'report' ? request(args) :
+    {ok:true,result:worker.operate(dir,args.method,args.params,() => cutoff+5)};
+  let sends = 0;
+  host.targets.send = async () => { sends++; throw Error('private transport error'); };
+  const timer = fakeTimer();
+  await startConsumer(() => host, 'first', 'canonical', cutover, timer.schedule);
+  await timer.run(5000);
+  assert.deepEqual(host.reports, [
+    {code:'SEND_FAILED',phase:'send',attempt:1,nextRetryMs:5000,permanent:false},
+    {code:'PREVIOUS_DELIVERY_UNKNOWN',phase:'claim',attempt:2,nextRetryMs:null,permanent:true},
+  ]);
+  assert.equal(sends, 1);
+  assert.deepEqual(timer.pending, []);
+});
+
+test('report transport failures still retry and only print the classified error', async () => {
+  const messages = [];
+  const start = vm.runInNewContext(main + '\nstartConsumer', {
+    console: {error: (...args) => messages.push(args.join(' '))},
+  });
+  const host = fakeHost();
+  host.node.request = async () => { throw Error('private RPC error'); };
+  const timer = fakeTimer();
+  await start(() => host, 'first', 'canonical', cutover, timer.schedule);
+  assert.deepEqual(messages, ['[maitian-community] LEDGER_UNAVAILABLE claim']);
+  assert.equal(timer.pending[0].delay, 5000);
+});
+
+test('report RPC rejects extra fields and arbitrary strings and never opens the ledger', t => {
+  const {dir} = fixture(t);
+  const stderr = t.mock.method(process.stderr, 'write', () => true);
+  const safe = {code:'RESOLVE_FAILED',phase:'resolve',attempt:1,nextRetryMs:5000,permanent:false};
+  const rpc = (method, params) => worker.handleRequest(dir, JSON.stringify({id:1,method,params}));
+  assert.deepEqual(rpc('report',safe).result,{status:'reported'});
+  assert.equal(stderr.mock.calls[0].arguments[0], '[maitian-community] ' + JSON.stringify(safe) + '\n');
+  for (const params of [
+    {...safe, detail:'private string'},
+    {...safe, code:'private string'},
+    {...safe, phase:'private string'},
+    {...safe, attempt:'private string'},
+  ]) {
+    assert.equal(rpc('report',params).error.data.code,'INVALID_REPORT');
+    assert.equal(stderr.mock.calls.at(-1).arguments[0],'[maitian-community] {"code":"INVALID_REPORT","phase":"report"}\n');
+  }
+  assert.equal(rpc('private string',{}).error.data.code,'INVALID_REQUEST');
+  assert.equal(stderr.mock.calls.at(-1).arguments[0],'[maitian-community] {"code":"INVALID_REQUEST","phase":"unknown"}\n');
+  assert.equal(fs.existsSync(path.join(dir,'outbox.sqlite')),false);
+});
+
+test('fixed cutover keeps gap pushes even with interleaved old rows and filters backfill and early occurrence', t => {
+  const {dir, add, run} = fixture(t);
+  add('before', iso(-1), iso(0), 'push', iso(-1));
+  add('gap');
+  add('interleaved-before', iso(-1), iso(0), 'push', iso(-1));
+  add('backfill', iso(1), iso(2), 'backfill');
+  add('early-occurrence', iso(-1));
+  add('invalid-received', iso(1), 'invalid');
+  assert.equal(run(500).status,'baseline');
+  const claim = run(501);
+  assert.equal(claim.event.id,'gap');
+  worker.operate(dir,'accept',{requestKey:claim.requestKey,task:'canonical'});
+  assert.equal(run(502).status,'idle');
+  assert.equal(run(503).status,'idle');
+});
+
+test('invalid, future and mismatched cutovers never change the epoch', t => {
+  const {dir, add, run} = fixture(t);
+  const stderr = t.mock.method(process.stderr, 'write', () => true);
+  const claim = (generation, cutover) => worker.operate(dir,'claim',{generation,cutover},() => cutoff+5);
+  for (const date of [null,'invalid','2026-12-01T00:00:00',iso(10)]) {
+    assert.throws(() => claim('first',date),/CUTOVER_INVALID/);
+  }
+  add('gap');
+  assert.equal(run(5).status,'baseline');
+  for (const generation of ['first','new']) {
+    assert.throws(() => claim(generation,iso(1)),/CUTOVER_MISMATCH/);
+  }
+  const response = worker.handleRequest(dir, JSON.stringify({
+    id:1, method:'claim', params:{generation:'new',cutover:iso(-1)},
+  }));
+  assert.equal(response.error.data.code,'CUTOVER_MISMATCH');
+  assert.equal(stderr.mock.calls.at(-1).arguments[0],'[maitian-community] {"code":"CUTOVER_MISMATCH","phase":"claim"}\n');
+  assert.equal(run(6).event.id,'gap');
 });

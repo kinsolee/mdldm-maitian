@@ -6,9 +6,30 @@
 
 1. 在运行 Cindy Desktop 的电脑核对版本、插件权限、伙伴 `bot_1796470231848_1jq943` 及其主对话的真实 session ID。版本依据为 0.1.160 的作者手册「插件任务 §4.11」及「Node 工作进程 §4.12」。插件通过 `cindy.targets.resolve({session})` 核对伙伴主对话，`targets.send` 指向固定的 bot，宿主在提交时再次解析。仅接受返回同一 taskId 的 queue 回执。权限包括 agent.tasks、agent.targets 和随包 Node worker（须支持 node:sqlite）。本次没有安装、申请权限、切换归属或投递。
 2. 在本机私有目录 `~/.config/maitian-community/`（0700）创建 `sources.json`，仅配置两个绝对文件路径。示例为 `{"inbox":"/path/to/cindy/inbox.db","ops":"/path/to/maitian/ops.db"}`。指向同一部署的 Cindy inbox 和麦田事件库，保持来源文件与目录稳定。worker 以只读方式分别打开两个库，只 SELECT events 的 ID、类型、平台、来源和时间；不加载任何 .env。独立 SQLite 文件 `outbox.sqlite` 存在这个私有目录中，包含 epochs 水位与 outbox 发件账。保留目录和账本，勿以较早备份覆盖运行状态。
-3. 获准上线后，在独立目录执行 `node scripts/stage-community-consumer.mjs 新的空路径 已核对的主对话ID`。用 Cindy Forge 对该目录打包、安装并启用此插件。这个命令只准备源文件，不连接宿主。每次切换都重新生成一份，离线归档旧包，不重新启用旧包。正常重启沿用当前安装包。首次轮询从同一只读快照取得现有 inbox 最大 rowid 与全部事件 ID，并在独立账本的一次事务中保存水位、切换时间及存量 ID 的 SHA-256。后续每轮按哈希排除历次切换时的存量，即使源库重建后行号和时间发生变化也不重放；服务中断重启沿用原水位。启用前完成的所有入箱均排除，迟到的补漏来源全部跳过。推送事件须同时满足发生、建事件、入箱三个时间严格晚于切换且均不在未来，缺失时间的行跳过。收件箱应保持追加写入；更换、还原或重建来源库后须重新切换。
+3. 获准上线后，在独立目录执行 `node scripts/stage-community-consumer.mjs 新的空路径 已核对的主对话ID 固定切换时刻`。切换时刻填已核对的实际业务切换时间，使用带时区的 ISO 8601 格式，例如 `2026-12-06T14:00:00+08:00`，时间不得晚于执行暂存的当下。暂存只写入启用标识、主对话 ID 和切换时刻。用 Cindy Forge 对暂存目录打包，再另行申请重装批准。正常重启沿用当前安装包和发件账。
 4. 插件每五秒扫描最多一百条元数据，每轮最多提交一件。通过后仅报告给伙伴做内部记录。未安装平台写入工具或授权是部署侧对后续伙伴行为的约束，插件自身没有平台连接或写入接口。若需禁止伙伴后续自主外发，先核对该伙伴现有权限、自动化与授权边界，再启用。
-5. 只读查看 `sqlite3 -readonly ~/.config/maitian-community/outbox.sqlite 'SELECT status,count(*) FROM outbox GROUP BY status'`。accepted 表示 Cindy 接受该输入，不能据此声称伙伴已处理。unknown 表示宿主可能已接收，或进程在实际发送前已中断。它会阻止任何后续自动发送。保留该记录，人工在 Cindy 核对原目标和原请求后再单独处置。来源断开、任务归属失效或收据不符时后台停止轮询并记录固定错误。排查后重启同一插件，未知状态仍会阻止发送。
-6. 回滚时仅在 Cindy 停用此插件。停用不会撤销已经交给宿主的输入；保留该目录、水位、账本及已有接收端、定时任务、launchd 设置。重新启用按第 3 步生成新切换标识。此变更未部署，也未对真实宿主验证回执。
+5. 只读查看 `sqlite3 -readonly ~/.config/maitian-community/outbox.sqlite 'SELECT status,count(*) FROM outbox GROUP BY status'`。accepted 表示 Cindy 接受该输入，不能据此声称伙伴已处理。unknown 表示宿主可能已接收，或进程在实际发送前已中断。它会阻止任何后续自动发送。保留该记录，人工在 Cindy 核对原目标和原请求后再单独处置。排查后重启同一插件，未知状态仍会阻止发送。
+6. 回滚时仅在 Cindy 停用此插件。停用不会撤销已经交给宿主的输入；保留该目录、水位、账本及已有接收端、定时任务、launchd 设置。重新启用已有账本时必须沿用该账本的固定切换时刻。此变更未部署，也未对真实宿主验证回执。
+
+## 固定切换时刻
+
+首次成功扫描时，将包内的切换时刻和入箱水位写入发件账。入箱时间在切换时刻及以前、或入箱时间无效的存量事件，其 ID 哈希写入排除表。水位保留所有切换后才入箱的事件，即使它们与切换前的条目交错。后续仅处理推送的 `comment.created` 和 `dm.received`，事件发生、创建、入箱三个时刻都须严格晚于切换且不晚于扫描时间。保留原账本升级时，包内时间必须和已有 epoch 一致，否则永久停并记录 `CUTOVER_MISMATCH`。已有旧版账本使用的 cutoff 是当时首次成功扫描的时刻。
+
+固定切换时刻到首次成功扫描之间的合格事件会排队通知社群。期间人工已处理的事件也可能收到通知，社群应按事件 ID 去重。这些通知仅包含元数据，插件无平台外发能力。保留来源库的追加写入特性。更换、还原或重建来源库前，先核对现有水位。
+
+## 日志和重试
+
+在 Cindy 主日志搜 `[maitian-community]`，这些行由 Node worker 写入 stderr，在主日志归为 `ghost node stderr`。页面故障上报包括类别码、阶段、连续失败次数、下一次重试延迟（毫秒）和是否永久停止。永久停止的延迟为 `null`。如果 Node 上报接口也失败，页面只在自身控制台记录类别和阶段。
+
+| 类别码 | 处理 |
+| --- | --- |
+| `MISSING_CAPABILITY`、`RESOLVE_FAILED` | 宿主能力未就绪或归属查询失败，退避重试 |
+| `LEDGER_UNAVAILABLE`、`SEND_FAILED`、`UNEXPECTED_FAILURE` | 账本接口、排队调用或其他运行错误，退避重试 |
+| `OWNER_MISMATCH`、`ACCEPTANCE_UNVERIFIED` | 目标归属或排队回执核对失败，永久停止 |
+| `PREVIOUS_DELIVERY_UNKNOWN` | 发件账有未知投递，永久停止。排队调用抛错后下一次 claim 也会命中此保护 |
+| `LEDGER_INVALID` | 发件账文件校验、来源别名校验或回执落账校验失败，永久停止 |
+| `CUTOVER_INVALID`、`CUTOVER_MISMATCH` | 包内切换时间无效、在未来或与账本不一致，永久停止 |
+
+退避从 5 秒开始，每次翻倍，最长 5 分钟。一轮成功后恢复每 5 秒扫描。Worker 还会记录固定的 `SOURCES_UNAVAILABLE`（来源配置或文件访问失败）、`SQLITE_ERROR`（数据库操作失败）、`INVALID_REQUEST` 或 `INVALID_REPORT`，便于定位对应阶段。日志字段不包含事件内容、平台用户文字、会话 ID、请求键、路径或异常原文。
 
 公开接口文档：[Cindy 插件任务与目标](https://github.com/makecindy/cindy/blob/v0.1.160/apps/desktop/resources/system-skills/cindy-plugin-creator/references/plugin-agent-tasks.md)，[Node worker](https://github.com/makecindy/cindy/blob/v0.1.160/apps/desktop/resources/system-skills/cindy-plugin-creator/references/plugin-node-worker.md)。

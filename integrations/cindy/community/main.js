@@ -1,41 +1,105 @@
-// Release staging substitutes the reviewed activation identifier and canonical session.
+// Release staging substitutes the activation identifier, canonical session and fixed cutover.
 // The source package is inert, including when accidentally installed.
 const activation = null;
 const session = null;
+const cutover = null;
 const target = Object.freeze({kind: 'bot', id: 'bot_1796470231848_1jq943'});
+const normalDelay = 5000;
+const maxDelay = 300000;
+const ledgerStops = new Set(['LEDGER_INVALID', 'CUTOVER_INVALID', 'CUTOVER_MISMATCH']);
 
-async function consume(host, generation, task) {
-  if (!generation) return 'disabled';
-  if (!task || !host?.targets?.resolve || !host.targets.send) throw Error('missing target capability or session');
-  const owner = await host.targets.resolve({session: task});
-  if (owner?.kind !== target.kind || owner.id !== target.id) throw Error('unverified task owner');
+class ConsumerError extends Error {
+  constructor(code, phase, permanent = false) {
+    super(code);
+    this.code = code;
+    this.phase = phase;
+    this.permanent = permanent;
+  }
+}
+
+async function consume(host, generation, task, switchedAt) {
+  if (!generation || !task || !switchedAt) return 'disabled';
+  if (typeof host?.targets?.resolve !== 'function' || typeof host.targets.send !== 'function' ||
+      typeof host?.node?.request !== 'function') {
+    throw new ConsumerError('MISSING_CAPABILITY', 'startup');
+  }
+  let owner;
+  try {
+    owner = await host.targets.resolve({session: task});
+  } catch {
+    throw new ConsumerError('RESOLVE_FAILED', 'resolve');
+  }
+  if (owner?.kind !== target.kind || owner.id !== target.id) {
+    throw new ConsumerError('OWNER_MISMATCH', 'resolve', true);
+  }
   const rpc = async (method, params) => {
-    const response = await host.node.request({method, params});
-    if (!response?.ok) throw Error('community ledger unavailable');
+    let response;
+    try {
+      response = await host.node.request({method, params});
+    } catch {
+      throw new ConsumerError('LEDGER_UNAVAILABLE', method);
+    }
+    if (!response?.ok) {
+      const code = response?.data?.code;
+      if (response?.errorCode === 'PROTOCOL_ERROR' && ledgerStops.has(code)) {
+        throw new ConsumerError(code, method, true);
+      }
+      throw new ConsumerError('LEDGER_UNAVAILABLE', method);
+    }
+    if (!response.result) throw new ConsumerError('LEDGER_UNAVAILABLE', method);
     return response.result;
   };
-  const claim = await rpc('claim', {generation});
+  const claim = await rpc('claim', {generation, cutover: switchedAt});
   if (!claim.requestKey) return claim.status;
-  const receipt = await host.targets.send({
-    target, delivery: 'queue', requestKey: claim.requestKey,
-    text: '麦田社群内部事件通知，仅记录元数据。禁止对外操作。\n' + JSON.stringify(claim.event)
-  });
-  if (receipt?.accepted !== true || receipt.delivery !== 'queue' || receipt.taskId !== task)
-    throw Error('unverified acceptance');
+  let receipt;
+  try {
+    receipt = await host.targets.send({
+      target, delivery: 'queue', requestKey: claim.requestKey,
+      text: '麦田社群内部事件通知，仅记录元数据。禁止对外操作。\n' + JSON.stringify(claim.event)
+    });
+  } catch {
+    throw new ConsumerError('SEND_FAILED', 'send');
+  }
+  if (receipt?.accepted !== true || receipt.delivery !== 'queue' || receipt.taskId !== task) {
+    throw new ConsumerError('ACCEPTANCE_UNVERIFIED', 'send', true);
+  }
   await rpc('accept', {requestKey: claim.requestKey, task});
   return 'accepted';
 }
 
-if (activation && session) {
+function startConsumer(getHost, generation, task, switchedAt, schedule = setTimeout) {
+  if (!generation || !task || !switchedAt) return;
+  let attempt = 0;
+  let delay = normalDelay;
   async function tick() {
+    const host = getHost();
     try {
-      const status = await consume(cindy, activation, session);
-      if (status === 'unknown') throw Error('unresolved previous delivery');
-    } catch {
-      console.error('麦田社群消费者暂停，请检查归属和独立发件账。');
+      const status = await consume(host, generation, task, switchedAt);
+      if (status === 'unknown') throw new ConsumerError('PREVIOUS_DELIVERY_UNKNOWN', 'claim', true);
+      attempt = 0;
+      delay = normalDelay;
+    } catch (error) {
+      const {code, phase, permanent} = error instanceof ConsumerError
+        ? error : new ConsumerError('UNEXPECTED_FAILURE', 'tick');
+      attempt++;
+      try {
+        const report = await host?.node?.request({method: 'report', params: {
+          code, phase, attempt, nextRetryMs: permanent ? null : delay, permanent
+        }});
+        if (!report?.ok) console.error('[maitian-community]', code, phase);
+      } catch {
+        console.error('[maitian-community]', code, phase);
+      }
+      if (permanent) return;
+      schedule(tick, delay);
+      delay = Math.min(delay * 2, maxDelay);
       return;
     }
-    setTimeout(tick, 5000);
+    schedule(tick, normalDelay);
   }
-  void tick();
+  return tick();
+}
+
+if (activation && session && cutover) {
+  void startConsumer(() => typeof cindy === 'undefined' ? undefined : cindy, activation, session, cutover);
 }

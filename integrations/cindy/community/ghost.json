@@ -3,7 +3,7 @@
   "id": "maitian-community",
   "name": "麦田社群消费者",
   "description": "将新互动的元数据交给指定 Cindy 伙伴。",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "minCindyVersion": "0.1.160",
   "entry": "main.js",
   "launch": "resident",
