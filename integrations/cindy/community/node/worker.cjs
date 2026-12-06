@@ -7,13 +7,9 @@ const {parseCutover, timestampFormat} = require('./cutover.cjs');
 
 const target = 'bot_1796470231848_1jq943';
 const action = 'notify';
+const eventWaitMs = 10 * 60 * 1000;
 const idHash = id => createHash('sha256').update(id).digest('hex');
 const timestamp = text => typeof text === 'string' && timestampFormat.test(text) ? Date.parse(text) : NaN;
-function afterCutover(text, cutoff, now) {
-  const value = timestamp(text);
-  return cutoff < value && value <= now;
-}
-
 class WorkerError extends Error {
   constructor(code) {
     super(code);
@@ -34,6 +30,7 @@ const reportPhases = new Map([
   ['SEND_FAILED', ['send']],
   ['ACCEPTANCE_UNVERIFIED', ['send']],
   ['PREVIOUS_DELIVERY_UNKNOWN', ['claim']],
+  ['EVENT_SKIPPED', ['claim']],
   ['UNEXPECTED_FAILURE', ['tick']],
 ]);
 
@@ -88,6 +85,7 @@ function operate(directory, method, params, clock = Date.now) {
       CREATE TABLE IF NOT EXISTS outbox(requestKey TEXT PRIMARY KEY, eventId TEXT, target TEXT, action TEXT,
         status TEXT NOT NULL, task TEXT, UNIQUE(target,eventId,action));`);
     let result;
+    let skipped = 0;
     if (method === 'accept') {
       if (state.prepare("UPDATE outbox SET status='accepted',task=? WHERE requestKey=? AND status='unknown'")
           .run(params.task, params.requestKey).changes !== 1) throw new WorkerError('LEDGER_INVALID');
@@ -128,14 +126,29 @@ function operate(directory, method, params, clock = Date.now) {
         const now = clock();
         const excluded = state.prepare('SELECT 1 FROM excluded_events WHERE id_hash=?');
         const lookup = ops.prepare('SELECT type,platformCode,occurredAt FROM events WHERE id=?');
-        const advance = state.prepare('UPDATE epochs SET cursor=? WHERE generation=?');
+        let cursor = epoch.cursor;
         for (const row of rows) {
-          advance.run(row.rowid, generation);
-          if (row.source !== 'push' || !['comment.created','dm.received'].includes(row.type)) continue;
-          if (excluded.get(idHash(row.id))) continue;
+          const created = timestamp(row.createdAt);
+          const received = timestamp(row.receivedAt);
+          if (row.source !== 'push' || !['comment.created','dm.received'].includes(row.type) ||
+              !(created > epoch.cutoff && received > epoch.cutoff) || excluded.get(idHash(row.id))) {
+            cursor = row.rowid;
+            continue;
+          }
           const original = lookup.get(row.id);
-          if (original?.type !== row.type || original.platformCode !== row.platform ||
-              ![row.createdAt,row.receivedAt,original.occurredAt].every(t => afterCutover(t, epoch.cutoff, now))) continue;
+          const occurred = original?.occurredAt === null ? null : timestamp(original?.occurredAt);
+          if (original && (original.type !== row.type || original.platformCode !== row.platform ||
+              (occurred !== null && !(occurred > epoch.cutoff)))) {
+            cursor = row.rowid;
+            continue;
+          }
+          if (!original || created > now || received > now || (occurred !== null && occurred > now)) {
+            if (now - received <= eventWaitMs) break;
+            skipped++;
+            cursor = row.rowid;
+            continue;
+          }
+          cursor = row.rowid;
           const key = createHash('sha256').update(JSON.stringify([target,row.id,action])).digest('hex');
           const insert = state.prepare("INSERT OR IGNORE INTO outbox VALUES(?,?,?,?,'unknown',NULL)");
           if (!insert.run(key,row.id,target,action).changes) continue;
@@ -143,9 +156,15 @@ function operate(directory, method, params, clock = Date.now) {
             occurredAt:original.occurredAt,receivedAt:row.receivedAt}};
           break;
         }
+        if (cursor !== epoch.cursor) {
+          state.prepare('UPDATE epochs SET cursor=? WHERE generation=?').run(cursor, generation);
+        }
       }
     } else throw new WorkerError('INVALID_REQUEST');
     state.exec('COMMIT');
+    for (let i = 0; i < skipped; i++) {
+      report({code:'EVENT_SKIPPED',phase:'claim',attempt:1,nextRetryMs:5000,permanent:false});
+    }
     return result;
   } finally {
     ops?.close();

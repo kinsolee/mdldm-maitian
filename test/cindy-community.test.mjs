@@ -52,11 +52,11 @@ test('disabled package and missing or wrong owner never open ledger or send',asy
   }
 });
 
-test('baseline excludes pre-cutover input, backfill, missing/early occurrence and ingress; duplicates and restart',async t => {
+test('baseline excludes pre-cutover input, backfill, malformed/early occurrence and ingress; duplicates and restart',async t => {
   const {dir,inbox,add,run} = fixture(t);
   add('pre',iso(-1),iso(0));
   assert.equal(run(0).status,'baseline');
-  add('late',iso(-1)); add('missing',null); add('ingress',iso(1),iso(0)); add('created',iso(1),iso(2),'push',iso(0));
+  add('late',iso(-1)); add('malformed','invalid'); add('ingress',iso(1),iso(0)); add('created',iso(1),iso(2),'push',iso(0));
   add('backfill',iso(1),iso(2),'backfill'); add('new');
   let sent;
   const host = {targets:{resolve:async()=>({kind:'bot',id:target}),send:async p=>{
@@ -66,7 +66,7 @@ test('baseline excludes pre-cutover input, backfill, missing/early occurrence an
   assert.match(sent.text,/"id":"new"/);
   assert.equal(sent.target.id,target);
   inbox.prepare('DELETE FROM events WHERE id=?').run('new');
-  add('padding',null); add('new');
+  add('padding',null,iso(2),'backfill'); add('new');
   assert.equal(run(5).status,'idle');
   add('after',iso(5),iso(6));
   assert.equal(run(7,'second').status,'baseline');
@@ -79,13 +79,13 @@ test('baseline identity survives source rebuild with new rowid and post-cutover 
   run(0);
   inbox.exec('DELETE FROM events');
   ops.exec('DELETE FROM events');
-  add('padding',null);
+  add('padding',null,iso(2),'backfill');
   add('old-id',iso(1),iso(2));
   add('fresh-id');
   assert.equal(run(4).event?.id,'fresh-id');
 });
 
-test('push committed during scan setup survives; future and historical timestamps stay excluded', t => {
+test('push committed during scan setup survives; historical timestamps stay excluded', t => {
   const {dir,inbox,add,run} = fixture(t);
   run(0);
   let now = cutoff + 1;
@@ -94,7 +94,6 @@ test('push committed during scan setup survives; future and historical timestamp
   t.mock.method(prototype, 'all', function (...args) {
     if (this.sourceSQL.includes('WHERE rowid>?')) {
       now = cutoff + 3;
-      add('future', iso(4), iso(4));
       add('historical', iso(-1), iso(2));
       add('concurrent-push', iso(2), iso(3));
     }
@@ -387,4 +386,98 @@ test('existing ledger retains its stored legacy cutoff and cursor on upgrade', t
   } finally {
     check.close();
   }
+});
+
+test('NULL occurrence uses only inbox creation and arrival timestamps', t => {
+  const {dir,add,run} = fixture(t);
+  run(0);
+  add('historical',iso(-1));
+  add('equal-cutoff',iso(0));
+  add('malformed','invalid');
+  add('null-occurrence',null);
+  const claim = run(5);
+  assert.equal(claim.event.id,'null-occurrence');
+  assert.equal(claim.event.occurredAt,null);
+  worker.operate(dir,'accept',{requestKey:claim.requestKey,task:'canonical'});
+  assert.equal(run(6).status,'idle');
+});
+
+test('missing ops event holds the cursor, then expires with a redacted report', t => {
+  const {dir,ops,add,run} = fixture(t);
+  const stderr = t.mock.method(process.stderr,'write',() => true);
+  run(0);
+  add('private-missing-event');
+  add('following-event');
+  ops.prepare('DELETE FROM events WHERE id=?').run('private-missing-event');
+  assert.equal(run(5).status,'idle');
+  assert.equal(run(600002).status,'idle');
+  assert.equal(stderr.mock.callCount(),0);
+  const ledger = new DatabaseSync(path.join(dir,'outbox.sqlite'),{readOnly:true});
+  try {
+    assert.equal(ledger.prepare('SELECT cursor FROM epochs').get().cursor,0);
+    const claim = run(600003);
+    assert.equal(claim.event.id,'following-event');
+    assert.equal(ledger.prepare('SELECT cursor FROM epochs').get().cursor,2);
+    assert.deepEqual(stderr.mock.calls.map(call => call.arguments[0]),[
+      '[maitian-community] {"code":"EVENT_SKIPPED","phase":"claim","attempt":1,"nextRetryMs":5000,"permanent":false}\n',
+    ]);
+  } finally {
+    ledger.close();
+  }
+});
+
+test('missing ops event can be delivered when its source row arrives before expiry', t => {
+  const {ops,add,run} = fixture(t);
+  run(0);
+  add('delayed');
+  ops.prepare('DELETE FROM events WHERE id=?').run('delayed');
+  add('following');
+  assert.equal(run(5).status,'idle');
+  ops.prepare('INSERT INTO events VALUES(?,?,?,?)').run('delayed','comment.created','Bili',null);
+  assert.equal(run(6).event.id,'delayed');
+});
+
+test('a future creation, arrival or occurrence blocks scanning until eligible', t => {
+  for (const [occurred,received,created] of [
+    [iso(5),iso(2),iso(2)],
+    [iso(1),iso(5),iso(2)],
+    [iso(1),iso(2),iso(5)],
+  ]) {
+    const {add,run} = fixture(t);
+    run(0);
+    add('future',occurred,received,'push',created);
+    add('following');
+    assert.equal(run(4).status,'idle');
+    assert.equal(run(5).event.id,'future');
+  }
+});
+
+test('mismatched and duplicate accept keys permanently stop scheduling', async t => {
+  const stderr = t.mock.method(process.stderr,'write',() => true);
+  for (const kind of ['mismatched','duplicate']) {
+    const {dir,add,run} = fixture(t);
+    run(0);
+    add('event');
+    const host = fakeHost();
+    const timer = fakeTimer();
+    const report = host.node.request;
+    host.node.request = async ({method,params}) => {
+      if (method === 'report') return report({method,params});
+      if (method === 'accept' && kind === 'duplicate') worker.operate(dir,method,params);
+      if (method === 'accept' && kind === 'mismatched') params = {...params,requestKey:'other'};
+      const reply = worker.handleRequest(dir,JSON.stringify({id:1,method,params}));
+      return reply.error
+        ? {ok:false,errorCode:'PROTOCOL_ERROR',data:reply.error.data}
+        : {ok:true,result:reply.result};
+    };
+    const resolveRequest = host.node.request;
+    host.node.request = async args => args.method === 'claim'
+      ? {ok:true,result:run(5)} : resolveRequest(args);
+    await startConsumer(() => host,'first','canonical',cutover,timer.schedule);
+    assert.deepEqual(host.reports, [{code:'LEDGER_INVALID',phase:'accept',attempt:1,nextRetryMs:null,permanent:true}]);
+    assert.deepEqual(timer.pending,[]);
+    assert.equal(run(6).status,kind === 'duplicate' ? 'idle' : 'unknown');
+  }
+  assert.deepEqual(stderr.mock.calls.map(call => call.arguments[0]),
+    Array(2).fill('[maitian-community] {"code":"LEDGER_INVALID","phase":"accept"}\n'));
 });

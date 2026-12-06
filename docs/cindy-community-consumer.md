@@ -13,7 +13,7 @@
 
 ## 固定切换时刻
 
-首次成功扫描时，将包内的切换时刻和入箱水位写入发件账。入箱时间在切换时刻及以前、或入箱时间无效的存量事件，其 ID 哈希写入排除表。水位保留所有切换后才入箱的事件，即使它们与切换前的条目交错。后续仅处理推送的 `comment.created` 和 `dm.received`，事件发生、创建、入箱三个时刻都须严格晚于切换且不晚于扫描时间。保留原账本升级时，包内时间必须和已有 epoch 一致，否则永久停并记录 `CUTOVER_MISMATCH`。已有旧版账本使用的 cutoff 是当时首次成功扫描的时刻。
+首次成功扫描时，将包内的切换时刻和入箱水位写入发件账。入箱时间在切换时刻及以前、或入箱时间无效的存量事件，其 ID 哈希写入排除表。水位保留所有切换后才入箱的事件，即使它们与切换前的条目交错。后续仅处理推送的 `comment.created` 和 `dm.received`。创建和入箱时间须严格晚于切换且不晚于扫描时间。若事件发生时间有值，也须符合这个区间。来源事件未写入，或任一有效时间晚于当前时间时，当前行保留在水位之后，下一轮重查。入箱超过 10 分钟仍未满足条件时跳过该行，并记录 `EVENT_SKIPPED`。保留原账本升级时，包内时间必须和已有 epoch 一致，否则永久停并记录 `CUTOVER_MISMATCH`。已有旧版账本使用的 cutoff 是当时首次成功扫描的时刻。
 
 固定切换时刻到首次成功扫描之间的合格事件会排队通知社群。期间人工已处理的事件也可能收到通知，社群应按事件 ID 去重。这些通知仅包含元数据，插件无平台外发能力。保留来源库的追加写入特性。更换、还原或重建来源库前，先核对现有水位。
 
@@ -24,12 +24,16 @@
 | 类别码 | 处理 |
 | --- | --- |
 | `MISSING_CAPABILITY`、`RESOLVE_FAILED` | 宿主能力未就绪或归属查询失败，退避重试 |
-| `LEDGER_UNAVAILABLE`、`SEND_FAILED`、`UNEXPECTED_FAILURE` | 账本接口、排队调用或其他运行错误，退避重试 |
+| `LEDGER_UNAVAILABLE`、`UNEXPECTED_FAILURE` | 账本接口或其他运行错误，退避重试 |
 | `PERMISSION_DENIED`、`TARGET_REQUEST_REJECTED` | 宿主拒绝、撤销权限或明确标记目标调用不可重试，永久停止 |
 | `OWNER_MISMATCH`、`ACCEPTANCE_UNVERIFIED` | 目标归属或排队回执核对失败，永久停止 |
-| `PREVIOUS_DELIVERY_UNKNOWN` | 发件账有未知投递，永久停止。排队调用抛错后下一次 claim 也会命中此保护 |
+| `SEND_FAILED` | 发送抛错，账本保留 `unknown`。退避后只重查账本，命中 `PREVIOUS_DELIVERY_UNKNOWN` 就停 |
+| `PREVIOUS_DELIVERY_UNKNOWN` | 发件账有未知投递，永久停止，等待人工核对 |
+| `EVENT_SKIPPED` | 事件入箱超过 10 分钟，来源记录仍缺失或时间仍超前，跳过该行并继续轮询 |
 | `LEDGER_INVALID` | 发件账文件校验、来源别名校验或回执落账校验失败，永久停止 |
 | `CUTOVER_INVALID`、`CUTOVER_MISMATCH` | 包内切换时间无效、在未来或与账本不一致，永久停止 |
+
+遇到 `PREVIOUS_DELIVERY_UNKNOWN`，先只读查看独立发件账中的 `unknown` 条目和事件 ID，再在固定伙伴的主对话与排队记录中核对同一个事件 ID，确认该输入是否已被接收。将确认结果交由维护者处理，账本状态另行审批后处置。处置完成再重启同一安装包。发件账仍有 `unknown` 时，重启后仍会停止。
 
 退避从 5 秒开始，每次翻倍，最长 5 分钟。一轮成功后恢复每 5 秒扫描。Worker 还会记录固定的 `SOURCES_UNAVAILABLE`（来源配置或文件访问失败）、`SQLITE_ERROR`（数据库操作失败）、`INVALID_REQUEST` 或 `INVALID_REPORT`，便于定位对应阶段。日志字段不包含事件内容、平台用户文字、会话 ID、请求键、路径或异常原文。
 
