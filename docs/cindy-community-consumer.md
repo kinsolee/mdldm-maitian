@@ -28,9 +28,9 @@
 | `MISSING_CAPABILITY`、`RESOLVE_FAILED` | 宿主能力未就绪或归属查询失败，退避重试 |
 | `RESOLVE_TIMEOUT` | 归属查询 15 秒未返回，退避重试 |
 | `SEND_TIMEOUT` | 发送 30 秒未返回，保留 `unknown`，不释放预留。下一轮检查发件账，若仍为 `unknown` 则永久停止 |
-| `LEDGER_TIMEOUT` | `phase=claim/accept/release` 指对应操作 15 秒未返回，退避后重查发件账。`accept` 或 `release` 结果不明时不假定该操作已完成，若下一轮仍为 `unknown` 则永久停止。`phase=report` 指日志调用超时，仅出现在页面控制台 |
+| `LEDGER_TIMEOUT` | `phase=claim/accept/release` 指对应操作 15 秒未返回，退避后重查发件账。收到明确的 `DELIVERY_REJECTED` 后，释放超时会直接永久停止。`accept` 或 `release` 结果不明时不假定该操作已完成，若下一轮仍为 `unknown` 则永久停止。`phase=report` 指日志调用超时，仅出现在页面控制台 |
 | `LEDGER_UNAVAILABLE`、`UNEXPECTED_FAILURE` | 账本接口或其他运行错误，退避重试 |
-| `PERMISSION_DENIED`、`TARGET_REQUEST_REJECTED` | 权限被拒绝、撤销或目标请求不可重试，永久停止。`DELIVERY_REJECTED` 明确未入队，先释放本地预留 |
+| `PERMISSION_DENIED`、`TARGET_REQUEST_REJECTED` | 权限被拒绝、撤销或目标请求不可重试，永久停止。`DELIVERY_REJECTED` 明确未入队，尝试释放本地预留后永久停止 |
 | `OWNER_MISMATCH`、`ACCEPTANCE_UNVERIFIED` | 目标归属或排队回执核对失败，永久停止 |
 | `SEND_FAILED` | `TASK_BUSY` 释放本地预留后按原 `requestKey` 退避重试。宿主按键保存持久回执，避免重复入队。若已有待确认回执，重试会得到 `DELIVERY_UNCERTAIN`，账本保留 `unknown` 并永久停止。发送结果不明时保留 `unknown`，退避后只重查账本并永久停止 |
 | `PREVIOUS_DELIVERY_UNKNOWN` | 发件账有未知投递，永久停止，等待人工核对 |
@@ -44,16 +44,16 @@
 | 预期日志 | 缺失时检查 |
 | --- | --- |
 | `STARTED`，带版本 `0.1.2` | 先确认暂存包已启用且页面进入启动逻辑。这一行在首次归属查询前发到 Node worker。若页面控制台已记录 `STARTED progress` 或 `LEDGER_TIMEOUT report`，检查页面到 Node 的桥或主日志收集 |
-| `RESOLVED` | 归属查询尚未完成或核对未通过，看 `phase=resolve` |
-| `CLAIMED`，状态为 `baseline`、`idle`、`selected` | 看 `phase=claim`。连续 `idle` 只记录一次，后续轮次仍可能只出现 `RESOLVED` |
+| `RESOLVED` | 启动或轮询失败后的首次核对成功时记录。若这一行迟迟未出现，看 `phase=resolve` |
+| `CLAIMED`，状态为 `baseline`、`idle`、`selected` | 看 `phase=claim`。连续 `idle` 只记录一次 |
 | `SENT` | 仅在 `CLAIMED selected` 后预期出现。看 `phase=send` 和宿主回执核对结果 |
 | `ACCEPTED` | `SENT` 后仍未落账，看 `phase=accept`。先确认账本和宿主回执 |
 
 Cindy 0.1.160 的目标桥主要依靠 `error.code`，页面收不到宿主的 `retryable` 字段。发送过程中报告权限拒绝时仍保留预留，因为权限也可能在主机排队后变化。宿主若返回 `DELIVERY_UNCERTAIN`，或者错误码缺失或无法识别，也保留 `unknown`。
 
-`TASK_BUSY` 持续时，轮询按 5 秒到 5 分钟的间隔继续重试同一事件，后面的事件在它之后等待。
+`TASK_BUSY` 且预留已释放时，轮询按 5 秒到 5 分钟的间隔用原键重试同一事件，后面的事件在它之后等待。若释放超时但已落账，下一轮仍用原键；若仍是 `unknown`，下一轮永久停止。
 
-`DELIVERY_REJECTED` 释放本地预留后永久停止。重启无法清除宿主已留下的回执，使用同键重发通常会得到 `DELIVERY_UNCERTAIN`，随后停在 `PREVIOUS_DELIVERY_UNKNOWN`。先人工核对宿主状态再决定如何处置。
+`DELIVERY_REJECTED` 会尝试释放本地预留，无论释放成功、失败或超时，本轮都永久停止。释放失败或超时时，日志保留对应的 `phase=release` 类别。重启无法清除宿主已留下的回执，使用同键重发通常会得到 `DELIVERY_UNCERTAIN`，随后停在 `PREVIOUS_DELIVERY_UNKNOWN`。先人工核对宿主状态再决定如何处置。
 
 遇到 `PREVIOUS_DELIVERY_UNKNOWN`，先只读查看独立发件账中的 `unknown` 条目和事件 ID，再在固定伙伴的主对话与排队记录中核对同一个事件 ID，确认该输入是否已被接收。确认已接收时，由维护者获批后将对应账目核销为 `accepted`。确认未接收时，由维护者先决定是否补发并记录处理结果，再获批处置该账目。无法确认时保留 `unknown`，避免再次投递。账目处置完成后重启同一安装包，扫描从保存的水位继续。
 

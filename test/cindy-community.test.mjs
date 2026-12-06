@@ -716,13 +716,21 @@ test('progress starts before resolve and suppresses repeated idle claims', async
   const idle = {code:'CLAIMED',status:'idle'};
   assert.deepEqual(order,[
     {code:'STARTED',version:'0.1.2'}, 'resolve', resolved, 'claim', {code:'CLAIMED',status:'baseline'},
-    'resolve', resolved, 'claim', idle,
-    'resolve', resolved, 'claim',
-    'resolve', resolved, 'claim', {code:'CLAIMED',status:'selected'},
+    'resolve', 'claim', idle,
+    'resolve', 'claim',
+    'resolve', 'claim', {code:'CLAIMED',status:'selected'},
     'send', {code:'SENT'}, 'accept', {code:'ACCEPTED'},
-    'resolve', resolved, 'claim', idle,
-    'resolve', resolved, 'claim',
+    'resolve', 'claim', idle,
+    'resolve', 'claim',
   ]);
+  order.length = 0;
+  host.targets.resolve = () => { throw Error('temporary failure'); };
+  await timer.run(5000);
+  host.targets.resolve = resolve;
+  claims.push({status:'idle'}, {status:'idle'});
+  await timer.run(5000);
+  await timer.run(5000);
+  assert.deepEqual(order,['report', resolved, 'claim', 'claim']);
 });
 
 test('progress RPC accepts only whitelisted fields and never opens the ledger', t => {
@@ -741,4 +749,49 @@ test('progress RPC accepts only whitelisted fields and never opens the ledger', 
     {code:'SENT',requestKey:'private'}, {code:'private'}, {code:'STARTED'},
   ]) assert.equal(rpc(params).error.data.code,'INVALID_REPORT');
   assert.equal(fs.existsSync(path.join(dir,'outbox.sqlite')),false);
+});
+
+test('a committed release with a late reply stops rejected delivery and retries busy delivery with the original key', async t => {
+  for (const rejection of ['DELIVERY_REJECTED', 'TASK_BUSY']) {
+    const {dir,add,run} = fixture(t);
+    run(0);
+    add('event');
+    const host = fakeHost();
+    const timer = fakeTimer();
+    const request = host.node.request;
+    const reply = Promise.withResolvers();
+    const keys = [];
+    let released;
+    host.node.request = async args => {
+      const {method, params} = args;
+      if (method === 'report' || method === 'progress') return request(args);
+      const result = worker.operate(dir,method,params,() => cutoff+5);
+      if (method === 'release') {
+        released = result;
+        await reply.promise;
+      }
+      return {ok:true,result};
+    };
+    const send = host.targets.send;
+    host.targets.send = async args => {
+      keys.push(args.requestKey);
+      if (keys.length === 1) throw Object.assign(Error('private'),{code:rejection});
+      return send(args);
+    };
+    await startConsumer(() => host,'first','canonical',cutover,timer.schedule,fastTimeouts);
+    assert.equal(released?.status,'released');
+    const permanent = rejection === 'DELIVERY_REJECTED';
+    assert.deepEqual(host.reports,[{
+      code:'LEDGER_TIMEOUT',phase:'release',attempt:1,nextRetryMs:permanent ? null : 5000,permanent,
+    }]);
+    reply.resolve();
+    if (permanent) {
+      assert.deepEqual(timer.pending,[]);
+      assert.equal(keys.length,1);
+    } else {
+      await timer.run(5000);
+      assert.deepEqual(keys,[keys[0],keys[0]]);
+      assert.equal(run(6).status,'idle');
+    }
+  }
 });

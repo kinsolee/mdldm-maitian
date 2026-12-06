@@ -96,8 +96,20 @@ async function consume(host, generation, task, switchedAt, {
     if (error instanceof ConsumerError) throw error;
     const code = error?.code;
     if (code === 'TASK_BUSY' || code === 'DELIVERY_REJECTED') {
-      await rpc('release', {requestKey: claim.requestKey, code});
-      if (code === 'DELIVERY_REJECTED') throw new ConsumerError('TARGET_REQUEST_REJECTED', 'send', true);
+      const permanentlyRejected = code === 'DELIVERY_REJECTED';
+      try {
+        await rpc('release', {requestKey: claim.requestKey, code});
+      } catch (releaseError) {
+        // A rejected delivery must stop even if the reservation was already deleted.
+        if (permanentlyRejected) {
+          const releaseCode = releaseError instanceof ConsumerError ? releaseError.code : 'LEDGER_UNAVAILABLE';
+          throw new ConsumerError(releaseCode, 'release', true);
+        }
+        // After TASK_BUSY, a committed release allows a retry with the same key.
+        // An uncommitted release leaves unknown and the next claim stops the loop.
+        throw releaseError;
+      }
+      if (permanentlyRejected) throw new ConsumerError('TARGET_REQUEST_REJECTED', 'send', true);
     }
     // The host can report a permission change after sending. Keep the reservation.
     throw targetFailure({code}, 'send', 'SEND_FAILED');
@@ -114,6 +126,7 @@ async function consume(host, generation, task, switchedAt, {
 function startConsumer(getHost, generation, task, switchedAt, schedule = setTimeout, timeouts = hostTimeouts) {
   if (!generation || !task || !switchedAt) return;
   let started = false;
+  let resolved = false;
   let previousClaimStatus;
   async function log(host, method, params) {
     try {
@@ -136,6 +149,10 @@ function startConsumer(getHost, generation, task, switchedAt, schedule = setTime
         await log(host, 'progress', {code: 'STARTED', version});
       }
       const progress = async params => {
+        if (params.code === 'RESOLVED') {
+          if (resolved) return;
+          resolved = true;
+        }
         if (params.code === 'CLAIMED') {
           if (params.status === 'idle' && previousClaimStatus === 'idle') return;
           previousClaimStatus = params.status;
@@ -149,6 +166,7 @@ function startConsumer(getHost, generation, task, switchedAt, schedule = setTime
     } catch (error) {
       const {code, phase, permanent} = error instanceof ConsumerError
         ? error : new ConsumerError('UNEXPECTED_FAILURE', 'tick');
+      resolved = false;
       attempt++;
       await log(host, 'report', {
         code, phase, attempt, nextRetryMs: permanent ? null : delay, permanent
