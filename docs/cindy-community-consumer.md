@@ -1,15 +1,24 @@
 # Cindy 社群消费者（默认关闭）
 
-独立入口是 `integrations/cindy/community/ghost.json`。默认包的后台逻辑立即结束，不读取数据库、不调用宿主。离线验收运行 `node --test test/cindy-community.test.mjs`。测试只使用临时 SQLite 和模拟目标，不能作为真实接收证明。
+插件入口是 `integrations/cindy/community/ghost.json`。源码包默认关闭消费。离线验收可运行 `node --test test/cindy-community.test.mjs`，使用临时 SQLite 和模拟宿主。真实自动化的运行记录用于上线验收。
 
 ## 上线准备
 
-1. 在运行 Cindy Desktop 的电脑核对版本、插件权限、伙伴 `bot_1796470231848_1jq943` 及其主对话的真实 session ID。版本依据为 0.1.160 的作者手册「插件任务 §4.11」及「Node 工作进程 §4.12」。插件通过 `cindy.targets.resolve({session})` 核对伙伴主对话，`targets.send` 指向固定的 bot，宿主在提交时再次解析。仅接受返回同一 taskId 的 queue 回执。权限包括 agent.tasks、agent.targets 和随包 Node worker（须支持 node:sqlite）。本次没有安装、申请权限、切换归属或投递。
-2. 在本机私有目录 `~/.config/maitian-community/`（0700）创建 `sources.json`，仅配置两个绝对文件路径。示例为 `{"inbox":"/path/to/cindy/inbox.db","ops":"/path/to/maitian/ops.db"}`。指向同一部署的 Cindy inbox 和麦田事件库，保持来源文件与目录稳定。worker 以只读方式分别打开两个库，只 SELECT events 的 ID、类型、平台、来源和时间；不加载任何 .env。独立 SQLite 文件 `outbox.sqlite` 存在这个私有目录中，包含 epochs 水位与 outbox 发件账。保留目录和账本，勿以较早备份覆盖运行状态。
-3. 获准上线后，在独立目录执行 `node scripts/stage-community-consumer.mjs 新的空路径 已核对的主对话ID 固定切换时刻`。切换时刻填已核对的实际业务切换时间，使用带时区的 ISO 8601 格式，例如 `2026-12-06T14:00:00+08:00`，时间不得晚于执行暂存的当下。暂存只写入启用标识、主对话 ID 和切换时刻。用 Cindy Forge 对暂存目录打包，再另行申请重装批准。正常重启沿用当前安装包和发件账。
-4. 插件每五秒扫描最多一百条元数据，每轮最多提交一件。通过后仅报告给伙伴做内部记录。未安装平台写入工具或授权是部署侧对后续伙伴行为的约束，插件自身没有平台连接或写入接口。若需禁止伙伴后续自主外发，先核对该伙伴现有权限、自动化与授权边界，再启用。
-5. 只读查看 `sqlite3 -readonly ~/.config/maitian-community/outbox.sqlite 'SELECT status,count(*) FROM outbox GROUP BY status'`。accepted 表示 Cindy 接受该输入，不能据此声称伙伴已处理。unknown 表示宿主可能已接收，或进程在实际发送前已中断。它会阻止任何后续自动发送。保留该记录，人工在 Cindy 核对原目标和原请求后再单独处置。排查后重启同一插件，未知状态仍会阻止发送。
-6. 回滚时仅在 Cindy 停用此插件。停用不会撤销已经交给宿主的输入；保留该目录、水位、账本及已有接收端、定时任务、launchd 设置。重新启用已有账本时必须沿用该账本的固定切换时刻。此变更未部署，也未对真实宿主验证回执。
+1. 在运行 Cindy Desktop 的电脑核对宿主版本。插件要求 Cindy 0.1.160 或更新版本、支持 `node:sqlite` 的随包 Node worker，以及发布 `maitian.interaction` 的插件事件权限。
+2. 在本机私有目录 `~/.config/maitian-community/`（0700）使用 `sources.json` 配置两个绝对文件路径，例如 `{"inbox":"/path/to/cindy/inbox.db","ops":"/path/to/maitian/ops.db"}`。两者指向同一部署的 Cindy inbox 和麦田事件库。worker 以只读方式打开两库，仅读取事件 ID、类型、平台、来源和时间。独立账本 `outbox.sqlite` 存在这个目录中，记录切换水位和发件状态。保留目录和账本，避免用较早备份覆盖运行状态。
+3. 在仓库根目录执行 `node scripts/stage-community-consumer.mjs NEW_DIRECTORY CUTOVER_ISO8601`。第一个参数是尚不存在的输出目录，第二个参数是实际切换时间，须为带时区的 ISO 8601 字符串且不得晚于当前时间，例如 `2026-12-06T14:00:00+08:00`。脚本生成启用标识，只替换暂存副本中 `activation` 和 `cutover` 两行。用 Cindy Forge 打包暂存目录。合并后重装需要另行批准，权限变化会在 Cindy 中弹出确认。
+4. 获准后，在 Cindy 新建一条自动化，绑定已有社群主任务。触发方式只选「事件」，来源选「麦田社群消费者」，事件选「麦田新互动」`maitian.interaction`。保留全部互动时，将平台和互动类型条件留空。新建自动化需要另行批准。社群任务按事件 ID 去重，做内部记录或生成回复草稿，外发仍需用户批准。
+5. 上线后，先在主日志看到 `STARTED`，再从自动化运行记录核对一条实际互动的完整麦田事件 ID。可用 `sqlite3 -readonly ~/.config/maitian-community/outbox.sqlite 'SELECT status,count(*) FROM outbox GROUP BY status'` 核对账本状态。正常重启沿用当前安装包和账本。
+
+## 投递流程
+
+插件先将 `STARTED` 写入 Node 进度日志，再向 Cindy 报告 `listening` 并读取当前订阅。确认列表为空时，暂停取件并按退避间隔检查本地订阅状态。Cindy 推送更新后，有订阅即在下一轮恢复取件。旧宿主缺少订阅读取接口时，插件继续取件，以发布回执为准。
+
+每轮最多扫描一百条元数据并发布一件。插件用完整麦田事件 ID 发布 `maitian.interaction`。事件时间采用毫秒时间戳，实际发生时间缺失时用入箱时间。事件主题仅包含平台和「新评论」或「新私信」。随事件发送的 `data` 限于 `eventId`、`eventType`、`platform`、`occurredAt` 和 `receivedAt`。其中 `occurredAt` 为 ISO 字符串，缺失时为空字符串。评论或私信正文、用户名、任务会话和文件路径留在各自的来源系统中。
+
+- `ok:true` 且 `accepted >= 1` 或 `duplicate:true` 时，将预留核销为 `accepted`。这表示宿主已入队或确认已收到该事件，业务处理状态以自动化运行记录为准。
+- `ok:true` 且 `accepted:0`、未确认重复时，释放预留，把事件放回待取件位置并退避重试。自动化暂停、没有订阅或筛选条件排除该事件时，可能收到这个回执。后续事件会在当前事件之后等待。
+- 发布失败、抛错或超时时，保留 `unknown` 预留，下一轮用同一事件 ID 重发。Cindy 的去重窗口为 24 小时，预留超过 20 小时则停止自动消费，等待人工核对。升级旧账本时，缺少可信创建时间的未知预留也交由人工核对。
 
 ## 固定切换时刻
 
@@ -21,42 +30,34 @@
 
 ## 日志和重试
 
-在 Cindy 主日志搜 `[maitian-community]`，这些行由 Node worker 写入 stderr，在主日志归为 `ghost node stderr`。页面故障上报包括类别码、阶段、连续失败次数、下一次重试延迟（毫秒）和是否永久停止。永久停止的延迟为 `null`。如果 Node 上报接口失败或超过 5 秒，页面只在自身控制台记录类别和阶段，消费循环继续按原结果处理。
+在 Cindy 主日志搜索 `[maitian-community]`，Node worker 写入 stderr 的行归为 `ghost node stderr`。故障报告包含类别码、阶段、连续失败次数、下次重试延迟（毫秒）和是否永久停止。永久停止的延迟为 `null`。日志请求超过 5 秒或无法写入时，页面控制台记录类别和阶段，主循环按原结果继续。
 
 | 类别码 | 处理 |
 | --- | --- |
-| `MISSING_CAPABILITY`、`RESOLVE_FAILED` | 宿主能力未就绪或归属查询失败，退避重试 |
-| `RESOLVE_TIMEOUT` | 归属查询 15 秒未返回，退避重试 |
-| `SEND_TIMEOUT` | 发送 30 秒未返回，保留 `unknown`，不释放预留。下一轮检查发件账，若仍为 `unknown` 则永久停止 |
-| `LEDGER_TIMEOUT` | `phase=claim/accept/release` 指对应操作 15 秒未返回，退避后重查发件账。收到明确的 `DELIVERY_REJECTED` 后，释放超时会直接永久停止。`accept` 或 `release` 结果不明时不假定该操作已完成，若下一轮仍为 `unknown` 则永久停止。claim 超时也可能已创建 `unknown` 预留，此时尚未发送，下一轮同样永久停止。`phase=report` 指日志调用超时，仅出现在页面控制台 |
+| `MISSING_CAPABILITY` | 宿主能力未就绪，退避重试 |
+| `NO_SUBSCRIPTION` | 首次确认没有订阅时记录进度。当订阅恢复后，下一轮继续取件 |
+| `PUBLISH_FAILED`、`PUBLISH_TIMEOUT` | 发布未取得有效回执或 30 秒超时，保留预留，退避后用同一事件 ID 重试 |
+| `NOT_ACCEPTED` | 宿主确认本次有零个自动化入队，且未确认重复。释放预留，再退避重试 |
+| `LEDGER_TIMEOUT` | `phase=claim/accept/release` 表示相应账本操作 15 秒未返回，退避后以账本状态为准。若仍为 `unknown`，在有效期内重发同一事件。 `phase=report` 的日志调用超时只出现在页面控制台 |
 | `LEDGER_UNAVAILABLE`、`UNEXPECTED_FAILURE` | 账本接口或其他运行错误，退避重试 |
-| `PERMISSION_DENIED`、`TARGET_REQUEST_REJECTED` | 权限被拒绝、撤销或目标请求不可重试，永久停止。`DELIVERY_REJECTED` 明确未入队，尝试释放本地预留后永久停止 |
-| `OWNER_MISMATCH`、`ACCEPTANCE_UNVERIFIED` | 目标归属或排队回执核对失败，永久停止 |
-| `SEND_FAILED` | `TASK_BUSY` 释放本地预留后按原 `requestKey` 退避重试。宿主按键保存持久回执，避免重复入队。若已有待确认回执，重试会得到 `DELIVERY_UNCERTAIN`，账本保留 `unknown` 并永久停止。发送结果不明时保留 `unknown`，退避后只重查账本并永久停止 |
-| `PREVIOUS_DELIVERY_UNKNOWN` | 发件账有未知投递，永久停止，等待人工核对 |
-| `EVENT_SKIPPED` | 任一时间超前超过 10 分钟，或入箱超过 10 分钟仍缺来源记录或时间仍超前，跳过该行并继续轮询 |
+| `PREVIOUS_DELIVERY_STALE` | 未知预留超过 20 小时，或缺少可信创建时间，永久停止并等待人工核对 |
+| `EVENT_SKIPPED` | 任一时间超前超过 10 分钟，或入箱超过 10 分钟且仍缺来源记录或时间仍超前，跳过该行并继续轮询 |
 | `LEDGER_INVALID` | 发件账文件校验、来源别名校验或回执落账校验失败，永久停止 |
-| `GENERATION_REUSED` | 旧 generation 在更新后的 epoch 之后被重新启用，永久停止 |
+| `GENERATION_REUSED` | 旧启用标识在更新的 epoch 之后被重新启用，永久停止 |
 | `CUTOVER_INVALID`、`CUTOVER_MISMATCH` | 包内切换时间无效、在未来或与账本不一致，永久停止 |
 
-用本次启动和对应轮次的进度定位卡点。
-
-| 预期日志 | 缺失时检查 |
+| 预期进度 | 定位方式 |
 | --- | --- |
-| `STARTED`，带版本 `0.1.2` | 先确认暂存包已启用且页面进入启动逻辑。这一行在首次归属查询前发到 Node worker。若页面控制台已记录 `STARTED progress` 或 `LEDGER_TIMEOUT report`，检查页面到 Node 的桥或主日志收集 |
-| `RESOLVED` | 启动或轮询失败后的首次核对成功时记录。若这一行迟迟未出现，看 `phase=resolve` |
-| `CLAIMED`，状态为 `baseline`、`idle`、`selected` | 看 `phase=claim`。连续 `idle` 只记录一次 |
-| `SENT` | 仅在 `CLAIMED selected` 后预期出现。看 `phase=send` 和宿主回执核对结果 |
-| `ACCEPTED` | `SENT` 后仍未落账，看 `phase=accept`。先确认账本和宿主回执 |
+| `STARTED`，版本 `0.2.0` | 任一插件事件请求之前写入。若只在页面控制台看见 `STARTED progress` 或 `LEDGER_TIMEOUT report`，检查页面到 Node 的桥和主日志收集 |
+| `CLAIMED`，状态为 `baseline`、`idle` 或 `selected` | 核对 `phase=claim`。连续的 `idle` 只记录一次 |
+| `PUBLISHED` | 发布回执确认入队或重复后出现，失败时查看 `phase=publish` |
+| `ACCEPTED` | 发件账已成功核销。若仅见 `PUBLISHED`，查 `phase=accept` 和发件账 |
 
-Cindy 0.1.160 的目标桥主要依靠 `error.code`，页面收不到宿主的 `retryable` 字段。发送过程中报告权限拒绝时仍保留预留，因为权限也可能在主机排队后变化。宿主若返回 `DELIVERY_UNCERTAIN`，或者错误码缺失或无法识别，也保留 `unknown`。
+退避从 5 秒开始，每次翻倍，最长 5 分钟。恢复正常后每 5 秒扫描一次。Cindy 对单插件的发布限额是每 60 秒 60 次，状态和订阅读取共用另一个同等额度。Worker 还记录固定类别 `SOURCES_UNAVAILABLE`、`SQLITE_ERROR`、`INVALID_REQUEST` 和 `INVALID_REPORT`。故障和进度日志仅含固定类别与状态等诊断信息。
 
-`TASK_BUSY` 且预留已释放时，轮询按 5 秒到 5 分钟的间隔用原键重试同一事件，后面的事件在它之后等待。若释放超时但已落账，下一轮仍用原键；若仍是 `unknown`，下一轮永久停止。
+## 暂停、回滚与人工处置
 
-`DELIVERY_REJECTED` 会尝试释放本地预留，无论释放成功、失败或超时，本轮都永久停止。释放失败或超时时，日志保留对应的 `phase=release` 类别。重启无法清除宿主已留下的回执，使用同键重发通常会得到 `DELIVERY_UNCERTAIN`，随后停在 `PREVIOUS_DELIVERY_UNKNOWN`。先人工核对宿主状态再决定如何处置。
-
-遇到 `PREVIOUS_DELIVERY_UNKNOWN`，先只读查看独立发件账中的 `unknown` 条目，然后在宿主按同一 `requestKey` 查排队回执，并核对固定伙伴的主对话。若前一条是 `LEDGER_TIMEOUT phase=claim`，此次调用即使已写入预留也未进入发送。确认宿主从未收到该 `requestKey` 后，由维护者获批删除这一条 `unknown` 预留，再重启同一安装包继续扫描。如果此前卡在发送或接收确认阶段，确认已接收时由维护者获批后将对应账目核销为 `accepted`。确认未接收时，由维护者先决定是否补发并记录处理结果，再获批处置该账目。无法确认时保留 `unknown`，避免再次投递。账目处置完成后重启同一安装包，扫描从保存的水位继续。
-
-退避从 5 秒开始，每次翻倍，最长 5 分钟。一轮成功后恢复每 5 秒扫描。Worker 还会记录固定的 `SOURCES_UNAVAILABLE`（来源配置或文件访问失败）、`SQLITE_ERROR`（数据库操作失败）、`INVALID_REQUEST` 或 `INVALID_REPORT`，便于定位对应阶段。日志字段不包含事件内容、平台用户文字、会话 ID、请求键、路径或异常原文。
-
-公开接口文档：[Cindy 插件任务与目标](https://github.com/makecindy/cindy/blob/v0.1.160/apps/desktop/resources/system-skills/cindy-plugin-creator/references/plugin-agent-tasks.md)，[Node worker](https://github.com/makecindy/cindy/blob/v0.1.160/apps/desktop/resources/system-skills/cindy-plugin-creator/references/plugin-node-worker.md)。
+- 暂停自动化可以停止新的任务触发。停用插件可以停止新的事件发布。已经交给 Cindy 的输入仍需在自动化队列和运行记录中核对。保留切换水位、发件账和切换时刻，恢复运行时继续沿用同一账本。
+- 持续出现 `NOT_ACCEPTED` 时，核对自动化是否启用、是否选择了该插件的 `maitian.interaction`，以及筛选条件是否覆盖当前事件。确认订阅恢复后，等待下一轮重试。
+- 遇到 `PREVIOUS_DELIVERY_STALE`，先只读查看独立账本中的 `unknown` 条目，用完整麦田事件 ID 在 Cindy 自动化的队列、运行记录和社群主任务中核对。升级前由旧版插件留下的预留，还要对照旧投递渠道的记录。
+- 确认已入队或已处理后，由维护者获批将该预留核销为 `accepted`。确认从未入队时，由维护者决定是否补投，获批后处置对应预留。证据不足时保留预留并暂停消费。人工处置完成后重启同一安装包，从保存的水位继续。
