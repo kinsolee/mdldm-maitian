@@ -109,11 +109,8 @@ test('competing processes reserve once and retry the same reservation after rest
   });
   const results = await Promise.all([start(),start()]);
   assert.equal(results[0].event.id,'event');
-  const fresh = results.find(result => !result.retry);
-  assert.ok(fresh);
-  const retry = {...fresh,retry:true};
-  assert.deepEqual(results.find(result => result.retry),retry);
-  assert.deepEqual(run(6),retry);
+  assert.deepEqual(results[1],results[0]);
+  assert.deepEqual(run(6),results[0]);
   assert.equal(outbox(dir).length,1);
 });
 
@@ -176,7 +173,16 @@ function fakeTimer() {
   const pending = [];
   return {
     pending,
-    schedule: (tick, delay) => pending.push({tick, delay}),
+    schedule: (tick, delay) => {
+      const entry = {tick, delay};
+      pending.push(entry);
+      return entry;
+    },
+    cancel: entry => {
+      const index = pending.indexOf(entry);
+      assert.notEqual(index, -1);
+      pending.splice(index, 1);
+    },
     run: async delay => {
       assert.equal(pending.length, 1);
       const next = pending.shift();
@@ -433,7 +439,7 @@ test('mismatched accept keys permanently stop scheduling and report host status'
     ['[maitian-community] {"code":"LEDGER_INVALID","phase":"accept"}\n']);
 });
 
-test('terminal acknowledgement is idempotent and competing outcomes cannot change it', t => {
+test('terminal acknowledgement is idempotent and preserves the strongest outcome', t => {
   const {dir,add,run} = fixture(t);
   run(0);
   add('accepted');
@@ -443,14 +449,18 @@ test('terminal acknowledgement is idempotent and competing outcomes cannot chang
   const accepted = run(5).requestKey;
   assert.deepEqual(accept(accepted),{status:'accepted'});
   assert.deepEqual(accept(accepted),{status:'accepted'});
-  assert.throws(() => finish(accepted,'not_accepted'),/LEDGER_INVALID/);
+  assert.deepEqual(finish(accepted,'not_accepted'),{status:'accepted'});
   const ignored = run(6).requestKey;
   assert.throws(() => finish(ignored,'unknown'),/LEDGER_INVALID/);
   assert.throws(() => finish('wrong','not_accepted'),/LEDGER_INVALID/);
+  assert.throws(() => worker.operate(dir,'accept',{requestKey:ignored,eventId:'wrong-event'}),/LEDGER_INVALID/);
   assert.deepEqual(finish(ignored,'not_accepted'),{status:'not_accepted'});
   assert.deepEqual(finish(ignored,'not_accepted'),{status:'not_accepted'});
-  assert.throws(() => accept(ignored),/LEDGER_INVALID/);
   assert.throws(() => finish(ignored,'unpublishable'),/LEDGER_INVALID/);
+  assert.deepEqual(finish(ignored,'duplicate_unconfirmed'),{status:'duplicate_unconfirmed',upgraded:true});
+  assert.deepEqual(finish(ignored,'not_accepted'),{status:'duplicate_unconfirmed'});
+  assert.deepEqual(accept(ignored),{status:'accepted',upgraded:true});
+  assert.deepEqual(finish(ignored,'duplicate_unconfirmed'),{status:'accepted'});
   assert.equal(run(7).status,'idle');
 });
 
@@ -510,7 +520,7 @@ test('progress RPC accepts only whitelisted fields and never opens the ledger', 
   const stderr = t.mock.method(process.stderr,'write',() => true);
   const rpc = params => worker.handleRequest(dir,JSON.stringify({id:1,method:'progress',params}));
   for (const params of [
-    {code:'STARTED',version:'10.20.300'}, {code:'NO_SUBSCRIPTION'}, {code:'LOOKUP_ID_TOO_LONG'}, {code:'NOT_ACCEPTED'}, {code:'EVENT_ID_TOO_LONG'}, {code:'PUBLISHED'}, {code:'ACCEPTED'},
+    {code:'STARTED',version:'10.20.300'}, {code:'NO_SUBSCRIPTION'}, {code:'LOOKUP_ID_TOO_LONG'}, {code:'NOT_ACCEPTED'}, {code:'DUPLICATE_UNCONFIRMED'}, {code:'OUTCOME_UPGRADED'}, {code:'EVENT_ID_TOO_LONG'}, {code:'PUBLISHED'}, {code:'ACCEPTED'},
     ...['baseline','idle','selected'].map(status => ({code:'CLAIMED',status})),
   ]) {
     assert.deepEqual(rpc(params).result,{status:'reported'});
@@ -635,10 +645,49 @@ test('a duplicate on a fresh reservation does not establish acceptance', async t
   add('event');
   const host = ledgerHost(dir);
   host.receipt = () => ({ok:true,accepted:0,duplicate:true});
-  assert.equal(await consume(host,'first',cutover),'not_accepted');
+  assert.equal(await consume(host,'first',cutover),'duplicate_unconfirmed');
   assert.equal(await consume(host,'first',cutover),'idle');
   assert.equal(host.methods.includes('accept'),false);
-  assert.equal(outbox(dir)[0].status,'not_accepted');
+  assert.equal(outbox(dir)[0].status,'duplicate_unconfirmed');
+});
+
+test('concurrent consumers settle the same reservation without losing positive delivery evidence', async t => {
+  const accepted = {ok:true,accepted:1,duplicate:false};
+  const ignored = {ok:true,accepted:0,duplicate:false};
+  const duplicate = {ok:true,accepted:0,duplicate:true};
+  for (const [firstReceipt,secondReceipt,firstStatus,secondProgress] of [
+    [accepted,ignored,'accepted',[]],
+    [accepted,duplicate,'accepted',[]],
+    [ignored,accepted,'not_accepted',['OUTCOME_UPGRADED']],
+    [duplicate,accepted,'duplicate_unconfirmed',['OUTCOME_UPGRADED']],
+  ]) {
+    const {dir,add,run} = fixture(t);
+    run(0);
+    add('event');
+    const start = () => {
+      const host = ledgerHost(dir);
+      const publishing = Promise.withResolvers();
+      const response = Promise.withResolvers();
+      host.receipt = event => {
+        publishing.resolve(event.id);
+        return response.promise;
+      };
+      const progress = [];
+      const completion = consume(host,'first',cutover,{progress:record => progress.push(record)});
+      return {publishing:publishing.promise,response,completion,progress};
+    };
+    const first = start();
+    const second = start();
+    assert.deepEqual(await Promise.all([first.publishing,second.publishing]),['event','event']);
+    assert.equal(outbox(dir).length,1);
+    first.response.resolve(firstReceipt);
+    assert.equal(await first.completion,firstStatus);
+    second.response.resolve(secondReceipt);
+    assert.equal(await second.completion,'accepted');
+    assert.equal(outbox(dir)[0].status,'accepted');
+    assert.deepEqual(second.progress.map(record => record.code).filter(code => code === 'OUTCOME_UPGRADED'),secondProgress);
+    assert.equal(run(6).status,'idle');
+  }
 });
 
 test('event ID length uses the host UTF-16 limit and skips an overlong event', async t => {
@@ -660,7 +709,7 @@ test('event ID length uses the host UTF-16 limit and skips an overlong event', a
   assert.equal(outbox(dir)[1].status,'accepted');
 });
 
-test('publish failures retain the reservation and retry the same ID before acknowledging once', async t => {
+test('an ignored event with a lost first receipt becomes duplicate_unconfirmed on retry', async t => {
   for (const [failure,code] of [
     [() => ({ok:false,error:'private host failure'}),'PUBLISH_FAILED'],
     [() => {throw Error('private host failure');},'PUBLISH_FAILED'],
@@ -670,7 +719,13 @@ test('publish failures retain the reservation and retry the same ID before ackno
     run(0);
     add('event');
     const host = ledgerHost(dir);
-    host.receipt = () => host.published.length === 1 ? failure() : {ok:true,accepted:0,duplicate:true};
+    const ignoredReceipts = new Set();
+    host.receipt = event => {
+      if (ignoredReceipts.has(event.id)) return {ok:true,accepted:0,duplicate:true};
+      // A paused automation writes the ignored receipt before the response is lost.
+      ignoredReceipts.add(event.id);
+      return failure();
+    };
     const timer = fakeTimer();
     await startConsumer(() => host,'first',cutover,timer.schedule,fastTimeouts);
     const [reservation] = outbox(dir);
@@ -681,8 +736,12 @@ test('publish failures retain the reservation and retry the same ID before ackno
     await timer.run(5000);
     await timer.run(5000);
     assert.deepEqual(host.published.map(event => event.id),['event','event']);
-    assert.equal(host.methods.filter(method => method === 'accept').length,1);
-    assert.deepEqual(outbox(dir),[{...reservation,status:'accepted'}]);
+    assert.equal(host.methods.includes('accept'),false);
+    assert.equal(host.methods.filter(method => method === 'finish').length,1);
+    assert.deepEqual(host.progress.filter(entry => entry.code === 'DUPLICATE_UNCONFIRMED'),[
+      {code:'DUPLICATE_UNCONFIRMED'},
+    ]);
+    assert.deepEqual(outbox(dir),[{...reservation,status:'duplicate_unconfirmed'}]);
   }
 });
 
@@ -692,7 +751,7 @@ test('an unknown reservation older than 20 hours permanently stops without publi
   add('event');
   const reservation = run(5);
   const twentyHours = 20*60*60*1000;
-  assert.deepEqual(run(5+twentyHours),{...reservation,retry:true});
+  assert.deepEqual(run(5+twentyHours),reservation);
   const host = ledgerHost(dir,() => cutoff+5+twentyHours+1);
   const timer = fakeTimer();
   await startConsumer(() => host,'first',cutover,timer.schedule);
@@ -702,6 +761,28 @@ test('an unknown reservation older than 20 hours permanently stops without publi
   }]);
   assert.deepEqual(timer.pending,[]);
   assert.deepEqual(host.statuses,['listening','error']);
+  assert.equal(outbox(dir)[0].status,'unknown');
+});
+
+test('without subscriptions a stale unknown reservation stops the pending retry path', async t => {
+  const {dir,add,run} = fixture(t);
+  run(0);
+  add('event');
+  run(5);
+  const host = ledgerHost(dir,() => cutoff+5+20*60*60*1000+1);
+  const send = host.send;
+  host.send = message => message.action === 'subscriptions'
+    ? Promise.resolve({ok:true,subscriptions:[]}) : send(message);
+  const timer = fakeTimer();
+  await startConsumer(() => host,'first',cutover,timer.schedule);
+  assert.deepEqual(host.published,[]);
+  assert.deepEqual(host.reports,[{
+    code:'PREVIOUS_DELIVERY_STALE',phase:'pending',attempt:1,nextRetryMs:null,permanent:true,
+  }]);
+  assert.equal(host.methods.includes('claim'),false);
+  assert.deepEqual(host.statuses,['listening','error']);
+  host.pushSubscriptions([{events:['maitian.interaction']}]);
+  assert.deepEqual(timer.pending,[]);
   assert.equal(outbox(dir)[0].status,'unknown');
 });
 
@@ -732,13 +813,13 @@ test('legacy outbox upgrades, preserving accepted and unresolved records', t => 
 test('empty subscriptions back off without claiming and host updates resume claims', async () => {
   const host = fakeHost([]);
   const timer = fakeTimer();
-  await startConsumer(() => host,'first',cutover,timer.schedule);
+  await startConsumer(() => host,'first',cutover,timer.schedule,undefined,timer.cancel);
   await timer.run(5000);
   assert.deepEqual(host.routines,['status','subscriptions']);
   assert.equal(host.methods.includes('claim'),false);
   assert.deepEqual(host.progress.map(record => record.code),['STARTED','NO_SUBSCRIPTION']);
   host.pushSubscriptions([{events:['maitian.interaction']}]);
-  await timer.run(10000);
+  await timer.run(5000);
   assert.equal(host.methods.filter(method => method === 'claim').length,1);
   host.pushSubscriptions([]);
   await timer.run(5000);
@@ -759,7 +840,7 @@ test('without subscriptions only an existing unknown reservation is retried', as
     ? Promise.resolve({ok:true,subscriptions:[]}) : send(message);
   host.receipt = event => ({ok:true,accepted:event.id === 'reserved' ? 0 : 1,duplicate:false});
   const timer = fakeTimer();
-  await startConsumer(() => host,'first',cutover,timer.schedule);
+  await startConsumer(() => host,'first',cutover,timer.schedule,undefined,timer.cancel);
   await timer.run(5000);
   await timer.run(10000);
   add('backlog-second');
@@ -769,7 +850,7 @@ test('without subscriptions only an existing unknown reservation is retried', as
     ['reserved',original.requestKey,'not_accepted'],
   ]);
   host.pushSubscriptions([{events:['maitian.interaction']}]);
-  await timer.run(20000);
+  await timer.run(5000);
   await timer.run(5000);
   assert.deepEqual(host.published.map(event => event.id),['reserved','backlog-first','backlog-second']);
   host.pushSubscriptions([]);

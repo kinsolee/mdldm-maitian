@@ -11,6 +11,9 @@ const eventWaitMs = 10 * 60 * 1000;
 const reservationMaxAgeMs = 20 * 60 * 60 * 1000;
 const idHash = id => createHash('sha256').update(id).digest('hex');
 const timestamp = text => typeof text === 'string' && timestampFormat.test(text) ? Date.parse(text) : NaN;
+const deliveryEvidence = new Map([
+  ['not_accepted', 1], ['duplicate_unconfirmed', 2], ['accepted', 3]
+]);
 class WorkerError extends Error {
   constructor(code) {
     super(code);
@@ -62,7 +65,8 @@ function progress(params) {
     log({code, version});
   } else if (code === 'CLAIMED' && ['baseline', 'idle', 'selected'].includes(status) && fieldCount === 2) {
     log({code, status});
-  } else if (['NO_SUBSCRIPTION', 'LOOKUP_ID_TOO_LONG', 'NOT_ACCEPTED', 'EVENT_ID_TOO_LONG', 'PUBLISHED', 'ACCEPTED'].includes(code) && fieldCount === 1) {
+  } else if (['NO_SUBSCRIPTION', 'LOOKUP_ID_TOO_LONG', 'NOT_ACCEPTED', 'DUPLICATE_UNCONFIRMED',
+    'EVENT_ID_TOO_LONG', 'OUTCOME_UPGRADED', 'PUBLISHED', 'ACCEPTED'].includes(code) && fieldCount === 1) {
     log({code});
   } else {
     throw new WorkerError('INVALID_REPORT');
@@ -108,14 +112,28 @@ function operate(directory, method, params, clock = Date.now) {
     let skipped = 0;
     if (method === 'accept' || method === 'finish') {
       const status = method === 'accept' ? 'accepted' : params?.status;
-      if ((method === 'finish' && !['not_accepted', 'unpublishable'].includes(status)) ||
+      if ((method === 'finish' && !['not_accepted', 'duplicate_unconfirmed', 'unpublishable'].includes(status)) ||
           typeof params?.requestKey !== 'string') throw new WorkerError('LEDGER_INVALID');
-      const {requestKey} = params;
-      const updated = state.prepare("UPDATE outbox SET status=? WHERE requestKey=? AND status='unknown'")
-        .run(status, requestKey).changes;
-      if (updated !== 1 && state.prepare('SELECT status FROM outbox WHERE requestKey=?')
-          .get(requestKey)?.status !== status) throw new WorkerError('LEDGER_INVALID');
-      result = {status};
+      const {requestKey, eventId} = params;
+      const current = state.prepare('SELECT status,eventId FROM outbox WHERE requestKey=?').get(requestKey);
+      if (!current || (eventId !== undefined && current.eventId !== eventId)) throw new WorkerError('LEDGER_INVALID');
+
+      if (current.status === status) {
+        result = {status};
+      } else if (current.status === 'unknown') {
+        state.prepare('UPDATE outbox SET status=? WHERE requestKey=?').run(status, requestKey);
+        result = {status};
+      } else {
+        const currentEvidence = deliveryEvidence.get(current.status);
+        const incomingEvidence = deliveryEvidence.get(status);
+        if (currentEvidence === undefined || incomingEvidence === undefined) throw new WorkerError('LEDGER_INVALID');
+        if (incomingEvidence > currentEvidence) {
+          state.prepare('UPDATE outbox SET status=? WHERE requestKey=?').run(status, requestKey);
+          result = {status, upgraded:true};
+        } else {
+          result = {status:current.status};
+        }
+      }
     } else if (method === 'claim' || method === 'pending') {
       const {generation} = params;
       if (typeof generation !== 'string' || !generation.length) throw new WorkerError('INVALID_REQUEST');
@@ -184,7 +202,7 @@ function retryReservation(pending, inbox, ops, now) {
   const row = inbox.prepare('SELECT id,type,platform,receivedAt,subjectId,conversationId FROM events WHERE id=?').get(pending.eventId);
   const original = ops.prepare('SELECT type,platformCode,occurredAt FROM events WHERE id=?').get(pending.eventId);
   if (!row || !original) throw new WorkerError('SOURCES_UNAVAILABLE');
-  return {...selected(pending.requestKey, row, original), retry:true};
+  return selected(pending.requestKey, row, original);
 }
 
 function claimNext(state, inbox, ops, epoch, clock) {

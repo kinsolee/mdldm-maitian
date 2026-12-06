@@ -62,15 +62,14 @@ async function consume(host, generation, switchedAt, {
   const recordOutcome = async (outcome = delivery.pending) => {
     // Keep a known outcome across ledger timeouts instead of publishing it again.
     delivery.pending = outcome;
-    const {requestKey, status, code} = outcome;
-    if (status === 'accepted') {
-      await rpc('accept', {requestKey});
-    } else {
-      await rpc('finish', {requestKey, status});
-    }
+    const {requestKey, eventId, status, code} = outcome;
+    const settled = status === 'accepted'
+      ? await rpc('accept', {requestKey, eventId})
+      : await rpc('finish', {requestKey, eventId, status});
     delivery.pending = undefined;
-    await progress({code});
-    return status;
+    if (settled.upgraded) await progress({code: 'OUTCOME_UPGRADED'});
+    if (settled.status === status) await progress({code});
+    return settled.status;
   };
   if (delivery.pending) return recordOutcome();
 
@@ -82,8 +81,9 @@ async function consume(host, generation, switchedAt, {
   }
   if (!claim.requestKey) return claim.status;
   const {id, type, platform, occurredAt, receivedAt, subjectId, conversationId} = claim.event;
+  const reservation = {requestKey: claim.requestKey, eventId: id};
   if (id.length > maxEventIdLength) {
-    return recordOutcome({requestKey: claim.requestKey, status: 'unpublishable', code: 'EVENT_ID_TOO_LONG'});
+    return recordOutcome({...reservation, status: 'unpublishable', code: 'EVENT_ID_TOO_LONG'});
   }
   const tooLong = value => typeof value === 'string' && value.length > maxLookupIdLength;
   const lookupId = value => typeof value === 'string' && !tooLong(value) ? value : '';
@@ -106,23 +106,39 @@ async function consume(host, generation, switchedAt, {
   }
   if (receipt?.ok !== true) throw new ConsumerError('PUBLISH_FAILED', 'publish');
   const accepted = Number.isSafeInteger(receipt.accepted) && receipt.accepted >= 1;
-  if (accepted || (claim.retry === true && receipt.duplicate === true)) {
+  if (accepted) {
     await progress({code: 'PUBLISHED'});
-    return recordOutcome({requestKey: claim.requestKey, status: 'accepted', code: 'ACCEPTED'});
+    return recordOutcome({...reservation, status: 'accepted', code: 'ACCEPTED'});
+  }
+  if (receipt.duplicate === true) {
+    return recordOutcome({...reservation, status: 'duplicate_unconfirmed', code: 'DUPLICATE_UNCONFIRMED'});
   }
   if (receipt.accepted === 0) {
-    return recordOutcome({requestKey: claim.requestKey, status: 'not_accepted', code: 'NOT_ACCEPTED'});
+    return recordOutcome({...reservation, status: 'not_accepted', code: 'NOT_ACCEPTED'});
   }
   throw new ConsumerError('PUBLISH_FAILED', 'publish');
 }
 
-function startConsumer(getHost, generation, switchedAt, schedule = setTimeout, timeoutOverrides = hostTimeouts) {
+function startConsumer(getHost, generation, switchedAt, schedule = setTimeout, timeoutOverrides = hostTimeouts,
+  cancelSchedule = clearTimeout) {
   if (!generation || !switchedAt) return;
   const timeouts = {...hostTimeouts, ...timeoutOverrides};
   let started = false;
   let subscribed = true;
   let idleWithoutSubscription = false;
   let routineHost;
+  let attempt = 0;
+  let delay = normalDelay;
+  let scheduled;
+  function scheduleTick(waitMs) {
+    const timer = {};
+    scheduled = timer;
+    timer.handle = schedule(() => {
+      if (scheduled !== timer) return;
+      scheduled = undefined;
+      return tick();
+    }, waitMs);
+  }
   const delivery = {};
   const routineRequest = (host, action, params = {}) => withTimeout(
     () => host.send({type: 'routine-request', action, ...params}),
@@ -139,6 +155,10 @@ function startConsumer(getHost, generation, switchedAt, schedule = setTimeout, t
         idleWithoutSubscription = false;
         delay = normalDelay;
         attempt = 0;
+        if (scheduled) {
+          cancelSchedule(scheduled.handle);
+          scheduleTick(normalDelay);
+        }
       }
     };
     host.onHostMessage?.(message => {
@@ -165,8 +185,6 @@ function startConsumer(getHost, generation, switchedAt, schedule = setTimeout, t
     }
     console.error('[maitian-community]', params.code, params.phase ?? method);
   }
-  let attempt = 0;
-  let delay = normalDelay;
   async function tick() {
     const host = getHost();
     try {
@@ -196,7 +214,7 @@ function startConsumer(getHost, generation, switchedAt, schedule = setTimeout, t
       if (status === 'stale') throw new ConsumerError('PREVIOUS_DELIVERY_STALE', pendingOnly ? 'pending' : 'claim', true);
       attempt = 0;
       if (!subscribed) {
-        schedule(tick, delay);
+        scheduleTick(delay);
         delay = Math.min(delay * 2, maxDelay);
         return;
       }
@@ -213,11 +231,11 @@ function startConsumer(getHost, generation, switchedAt, schedule = setTimeout, t
         await routineRequest(host, 'status', {status: 'error'});
         return;
       }
-      schedule(tick, delay);
+      scheduleTick(delay);
       delay = Math.min(delay * 2, maxDelay);
       return;
     }
-    schedule(tick, normalDelay);
+    scheduleTick(normalDelay);
   }
   return tick();
 }
