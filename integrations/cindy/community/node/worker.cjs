@@ -19,6 +19,9 @@ class WorkerError extends Error {
 
 const reportPhases = new Map([
   ['MISSING_CAPABILITY', ['startup']],
+  ['RESOLVE_TIMEOUT', ['resolve']],
+  ['SEND_TIMEOUT', ['send']],
+  ['LEDGER_TIMEOUT', ['claim', 'accept', 'release', 'report']],
   ['RESOLVE_FAILED', ['resolve']],
   ['PERMISSION_DENIED', ['resolve', 'send']],
   ['TARGET_REQUEST_REJECTED', ['resolve', 'send']],
@@ -52,6 +55,22 @@ function report(params) {
     throw new WorkerError('INVALID_REPORT');
   }
   log({code, phase, attempt, nextRetryMs, permanent});
+  return {status: 'reported'};
+}
+
+// Progress requests are accepted without opening the data sources or ledger.
+function progress(params) {
+  const {code, version, status} = params ?? {};
+  const fieldCount = Object.keys(params ?? {}).length;
+  if (code === 'STARTED' && version === '0.1.2' && fieldCount === 2) {
+    log({code, version});
+  } else if (code === 'CLAIMED' && ['baseline', 'idle', 'selected'].includes(status) && fieldCount === 2) {
+    log({code, status});
+  } else if (['RESOLVED', 'SENT', 'ACCEPTED'].includes(code) && fieldCount === 1) {
+    log({code});
+  } else {
+    throw new WorkerError('INVALID_REPORT');
+  }
   return {status: 'reported'};
 }
 
@@ -194,13 +213,14 @@ function handleRequest(directory, line) {
   try {
     const request = JSON.parse(line);
     id = request.id;
-    if (!['report', 'claim', 'accept', 'release'].includes(request.method)) throw new WorkerError('INVALID_REQUEST');
+    if (!['progress', 'report', 'claim', 'accept', 'release'].includes(request.method)) throw new WorkerError('INVALID_REQUEST');
     method = request.method;
-    const result = method === 'report' ? report(request.params) : operate(directory, method, request.params);
+    const result = method === 'progress' ? progress(request.params) :
+      method === 'report' ? report(request.params) : operate(directory, method, request.params);
     return {jsonrpc: '2.0', id, result};
   } catch (error) {
     const code = error instanceof WorkerError ? error.code :
-      method !== 'report' && method !== 'unknown' ? 'SQLITE_ERROR' : 'INVALID_REQUEST';
+      ['claim', 'accept', 'release'].includes(method) ? 'SQLITE_ERROR' : 'INVALID_REQUEST';
     log({code, phase: method});
     return {jsonrpc: '2.0', id, error: {
       code: -32000, message: 'community consumer operation failed', data: {code}

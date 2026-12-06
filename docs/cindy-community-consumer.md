@@ -21,11 +21,14 @@
 
 ## 日志和重试
 
-在 Cindy 主日志搜 `[maitian-community]`，这些行由 Node worker 写入 stderr，在主日志归为 `ghost node stderr`。页面故障上报包括类别码、阶段、连续失败次数、下一次重试延迟（毫秒）和是否永久停止。永久停止的延迟为 `null`。如果 Node 上报接口也失败，页面只在自身控制台记录类别和阶段。
+在 Cindy 主日志搜 `[maitian-community]`，这些行由 Node worker 写入 stderr，在主日志归为 `ghost node stderr`。页面故障上报包括类别码、阶段、连续失败次数、下一次重试延迟（毫秒）和是否永久停止。永久停止的延迟为 `null`。如果 Node 上报接口失败或超过 5 秒，页面只在自身控制台记录类别和阶段，消费循环继续按原结果处理。
 
 | 类别码 | 处理 |
 | --- | --- |
 | `MISSING_CAPABILITY`、`RESOLVE_FAILED` | 宿主能力未就绪或归属查询失败，退避重试 |
+| `RESOLVE_TIMEOUT` | 归属查询 15 秒未返回，退避重试 |
+| `SEND_TIMEOUT` | 发送 30 秒未返回，保留 `unknown`，不释放预留。下一轮检查发件账，若仍为 `unknown` 则永久停止 |
+| `LEDGER_TIMEOUT` | `phase=claim/accept/release` 指对应操作 15 秒未返回，退避后重查发件账。`accept` 或 `release` 结果不明时不假定该操作已完成，若下一轮仍为 `unknown` 则永久停止。`phase=report` 指日志调用超时，仅出现在页面控制台 |
 | `LEDGER_UNAVAILABLE`、`UNEXPECTED_FAILURE` | 账本接口或其他运行错误，退避重试 |
 | `PERMISSION_DENIED`、`TARGET_REQUEST_REJECTED` | 权限被拒绝、撤销或目标请求不可重试，永久停止。`DELIVERY_REJECTED` 明确未入队，先释放本地预留 |
 | `OWNER_MISMATCH`、`ACCEPTANCE_UNVERIFIED` | 目标归属或排队回执核对失败，永久停止 |
@@ -35,6 +38,16 @@
 | `LEDGER_INVALID` | 发件账文件校验、来源别名校验或回执落账校验失败，永久停止 |
 | `GENERATION_REUSED` | 旧 generation 在更新后的 epoch 之后被重新启用，永久停止 |
 | `CUTOVER_INVALID`、`CUTOVER_MISMATCH` | 包内切换时间无效、在未来或与账本不一致，永久停止 |
+
+用本次启动和对应轮次的进度定位卡点。
+
+| 预期日志 | 缺失时检查 |
+| --- | --- |
+| `STARTED`，带版本 `0.1.2` | 先确认暂存包已启用且页面进入启动逻辑。这一行在首次归属查询前发到 Node worker。若页面控制台已记录 `STARTED progress` 或 `LEDGER_TIMEOUT report`，检查页面到 Node 的桥或主日志收集 |
+| `RESOLVED` | 归属查询尚未完成或核对未通过，看 `phase=resolve` |
+| `CLAIMED`，状态为 `baseline`、`idle`、`selected` | 看 `phase=claim`。连续 `idle` 只记录一次，后续轮次仍可能只出现 `RESOLVED` |
+| `SENT` | 仅在 `CLAIMED selected` 后预期出现。看 `phase=send` 和宿主回执核对结果 |
+| `ACCEPTED` | `SENT` 后仍未落账，看 `phase=accept`。先确认账本和宿主回执 |
 
 Cindy 0.1.160 的目标桥主要依靠 `error.code`，页面收不到宿主的 `retryable` 字段。发送过程中报告权限拒绝时仍保留预留，因为权限也可能在主机排队后变化。宿主若返回 `DELIVERY_UNCERTAIN`，或者错误码缺失或无法识别，也保留 `unknown`。
 
