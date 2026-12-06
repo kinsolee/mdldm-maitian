@@ -33,7 +33,7 @@ async function withTimeout(operation, timeoutMs, code, phase) {
 }
 
 async function consume(host, generation, switchedAt, {
-  timeouts = hostTimeouts, progress = () => {}, delivery = {},
+  timeouts = hostTimeouts, progress = () => {}, delivery = {}, pendingOnly = false,
 } = {}) {
   if (!generation || !switchedAt) return 'disabled';
   if (typeof host?.send !== 'function' || typeof host?.node?.request !== 'function') {
@@ -74,7 +74,8 @@ async function consume(host, generation, switchedAt, {
   };
   if (delivery.pending) return recordOutcome();
 
-  const claim = await rpc('claim', {generation, cutover: switchedAt});
+  const claim = await rpc(pendingOnly ? 'pending' : 'claim', {generation, cutover: switchedAt});
+  if (pendingOnly && !claim.requestKey) return claim.status;
   const status = claim.requestKey ? 'selected' : claim.status;
   if (status === 'baseline' || status === 'idle' || status === 'selected') {
     await progress({code: 'CLAIMED', status});
@@ -125,15 +126,20 @@ function startConsumer(getHost, generation, switchedAt, schedule = setTimeout, t
   const delivery = {};
   const routineRequest = (host, action, params = {}) => withTimeout(
     () => host.send({type: 'routine-request', action, ...params}),
-    timeouts.routine, 'ROUTINE_TIMEOUT', 'status').catch(() => undefined);
+    timeouts.routine, action === 'status' ? 'STATUS_TIMEOUT' : 'SUBSCRIPTIONS_TIMEOUT', action).catch(() => undefined);
   async function initializeRoutines(host) {
     routineHost = host;
     subscribed = true;
     let receivedPush = false;
     const applySubscriptions = subscriptions => {
+      const wasSubscribed = subscribed;
       subscribed = subscriptions.some(subscription => !Array.isArray(subscription?.events) ||
         subscription.events.includes(eventType));
-      if (subscribed) idleWithoutSubscription = false;
+      if (subscribed && !wasSubscribed) {
+        idleWithoutSubscription = false;
+        delay = normalDelay;
+        attempt = 0;
+      }
     };
     host.onHostMessage?.(message => {
       if (routineHost !== host || message?.type !== 'routine-subscriptions' ||
@@ -171,15 +177,12 @@ function startConsumer(getHost, generation, switchedAt, schedule = setTimeout, t
       if (typeof host?.node?.request === 'function' && typeof host.send === 'function' && routineHost !== host) {
         await initializeRoutines(host);
       }
-      if (!subscribed && !delivery.pending) {
+      if (!subscribed) {
         if (!idleWithoutSubscription) {
           idleWithoutSubscription = true;
           await log(host, 'progress', {code: 'NO_SUBSCRIPTION'});
         }
         previousClaimStatus = undefined;
-        schedule(tick, delay);
-        delay = Math.min(delay * 2, maxDelay);
-        return;
       }
       const progress = async params => {
         if (params.code === 'CLAIMED') {
@@ -188,9 +191,15 @@ function startConsumer(getHost, generation, switchedAt, schedule = setTimeout, t
         }
         await log(host, 'progress', params);
       };
-      const status = await consume(host, generation, switchedAt, {timeouts, progress, delivery});
-      if (status === 'stale') throw new ConsumerError('PREVIOUS_DELIVERY_STALE', 'claim', true);
+      const pendingOnly = !subscribed;
+      const status = await consume(host, generation, switchedAt, {timeouts, progress, delivery, pendingOnly});
+      if (status === 'stale') throw new ConsumerError('PREVIOUS_DELIVERY_STALE', pendingOnly ? 'pending' : 'claim', true);
       attempt = 0;
+      if (!subscribed) {
+        schedule(tick, delay);
+        delay = Math.min(delay * 2, maxDelay);
+        return;
+      }
       delay = normalDelay;
     } catch (error) {
       const {code, phase, permanent} = error instanceof ConsumerError

@@ -22,13 +22,13 @@ const reportPhases = new Map([
   ['MISSING_CAPABILITY', ['startup']],
   ['PUBLISH_TIMEOUT', ['publish']],
   ['PUBLISH_FAILED', ['publish']],
-  ['LEDGER_TIMEOUT', ['claim', 'accept', 'finish']],
-  ['LEDGER_UNAVAILABLE', ['claim', 'accept', 'finish']],
-  ['LEDGER_INVALID', ['claim', 'accept', 'finish']],
-  ['CUTOVER_INVALID', ['claim']],
-  ['CUTOVER_MISMATCH', ['claim']],
-  ['GENERATION_REUSED', ['claim']],
-  ['PREVIOUS_DELIVERY_STALE', ['claim']],
+  ['LEDGER_TIMEOUT', ['claim', 'pending', 'accept', 'finish']],
+  ['LEDGER_UNAVAILABLE', ['claim', 'pending', 'accept', 'finish']],
+  ['LEDGER_INVALID', ['claim', 'pending', 'accept', 'finish']],
+  ['CUTOVER_INVALID', ['claim', 'pending']],
+  ['CUTOVER_MISMATCH', ['claim', 'pending']],
+  ['GENERATION_REUSED', ['claim', 'pending']],
+  ['PREVIOUS_DELIVERY_STALE', ['claim', 'pending']],
   ['EVENT_SKIPPED', ['claim']],
   ['UNEXPECTED_FAILURE', ['tick']],
 ]);
@@ -116,9 +116,7 @@ function operate(directory, method, params, clock = Date.now) {
       if (updated !== 1 && state.prepare('SELECT status FROM outbox WHERE requestKey=?')
           .get(requestKey)?.status !== status) throw new WorkerError('LEDGER_INVALID');
       result = {status};
-    } else if (method === 'claim') {
-      inbox = new DatabaseSync(config.inbox, {readOnly:true});
-      ops = new DatabaseSync(config.ops, {readOnly:true});
+    } else if (method === 'claim' || method === 'pending') {
       const {generation} = params;
       if (typeof generation !== 'string' || !generation.length) throw new WorkerError('INVALID_REQUEST');
       const cutoff = parseCutover(params.cutover);
@@ -129,7 +127,16 @@ function operate(directory, method, params, clock = Date.now) {
         throw new WorkerError('GENERATION_REUSED');
       }
       if (epoch && epoch.cutoff !== cutoff) throw new WorkerError('CUTOVER_MISMATCH');
-      if (!epoch || generation !== epoch.generation) {
+      const pending = state.prepare("SELECT requestKey,eventId,createdAtMs FROM outbox WHERE status='unknown' LIMIT 1").get();
+      if (method === 'pending' && !pending) {
+        state.exec('COMMIT');
+        return {status:'idle'};
+      }
+      inbox = new DatabaseSync(config.inbox, {readOnly:true});
+      ops = new DatabaseSync(config.ops, {readOnly:true});
+      if (method === 'pending') {
+        result = retryReservation(pending, inbox, ops, clock());
+      } else if (!epoch || generation !== epoch.generation) {
         inbox.exec('BEGIN');
         const exclude = state.prepare('INSERT OR IGNORE INTO excluded_events VALUES(?)');
         let cursor = 0;
@@ -147,13 +154,10 @@ function operate(directory, method, params, clock = Date.now) {
         inbox.exec('COMMIT');
         state.prepare('INSERT INTO epochs VALUES(?,?,?)').run(generation, cutoff, cursor);
         result = {status:'baseline'};
+      } else if (pending) {
+        result = retryReservation(pending, inbox, ops, clock());
       } else {
-        const pending = state.prepare("SELECT requestKey,eventId,createdAtMs FROM outbox WHERE status='unknown' LIMIT 1").get();
-        if (pending) {
-          result = retryReservation(pending, inbox, ops, clock());
-        } else {
-          ({result, skipped} = claimNext(state, inbox, ops, epoch, clock));
-        }
+        ({result, skipped} = claimNext(state, inbox, ops, epoch, clock));
       }
     } else throw new WorkerError('INVALID_REQUEST');
     state.exec('COMMIT');
@@ -236,14 +240,14 @@ function handleRequest(directory, line) {
   try {
     const request = JSON.parse(line);
     id = request.id;
-    if (!['progress', 'report', 'claim', 'accept', 'finish'].includes(request.method)) throw new WorkerError('INVALID_REQUEST');
+    if (!['progress', 'report', 'claim', 'pending', 'accept', 'finish'].includes(request.method)) throw new WorkerError('INVALID_REQUEST');
     method = request.method;
     const result = method === 'progress' ? progress(request.params) :
       method === 'report' ? report(request.params) : operate(directory, method, request.params);
     return {jsonrpc: '2.0', id, result};
   } catch (error) {
     const code = error instanceof WorkerError ? error.code :
-      ['claim', 'accept', 'finish'].includes(method) ? 'SQLITE_ERROR' : 'INVALID_REQUEST';
+      ['claim', 'pending', 'accept', 'finish'].includes(method) ? 'SQLITE_ERROR' : 'INVALID_REQUEST';
     log({code, phase: method});
     return {jsonrpc: '2.0', id, error: {
       code: -32000, message: 'community consumer operation failed', data: {code}

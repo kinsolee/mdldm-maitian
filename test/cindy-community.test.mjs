@@ -616,6 +616,19 @@ test('an ignored private message does not replay or block a following comment', 
   ]);
 });
 
+test('consecutive zero-acceptance receipts still advance to each subsequent event', async t => {
+  const {dir,add,run} = fixture(t);
+  run(0);
+  for (const id of ['first','second','third']) add(id);
+  const host = ledgerHost(dir);
+  host.receipt = () => ({ok:true,accepted:0,duplicate:false});
+  const timer = fakeTimer();
+  await startConsumer(() => host,'first',cutover,timer.schedule);
+  for (let i = 0; i < 3; i++) await timer.run(5000);
+  assert.deepEqual(host.published.map(event => event.id),['first','second','third']);
+  assert.deepEqual(outbox(dir).map(row => row.status),Array(3).fill('not_accepted'));
+});
+
 test('a duplicate on a fresh reservation does not establish acceptance', async t => {
   const {dir,add,run} = fixture(t);
   run(0);
@@ -731,6 +744,37 @@ test('empty subscriptions back off without claiming and host updates resume clai
   await timer.run(5000);
   assert.equal(host.methods.filter(method => method === 'claim').length,1);
   assert.equal(host.progress.filter(record => record.code === 'NO_SUBSCRIPTION').length,2);
+});
+
+test('without subscriptions only an existing unknown reservation is retried', async t => {
+  const {dir,add,run} = fixture(t);
+  run(0);
+  add('reserved');
+  add('backlog-first');
+  const original = run(5);
+  assert.equal(original.event.id,'reserved');
+  const host = ledgerHost(dir);
+  const send = host.send;
+  host.send = message => message.action === 'subscriptions'
+    ? Promise.resolve({ok:true,subscriptions:[]}) : send(message);
+  host.receipt = event => ({ok:true,accepted:event.id === 'reserved' ? 0 : 1,duplicate:false});
+  const timer = fakeTimer();
+  await startConsumer(() => host,'first',cutover,timer.schedule);
+  await timer.run(5000);
+  await timer.run(10000);
+  add('backlog-second');
+  assert.deepEqual(host.published.map(event => event.id),['reserved']);
+  assert.equal(host.methods.includes('claim'),false);
+  assert.deepEqual(outbox(dir).map(row => [row.eventId,row.requestKey,row.status]),[
+    ['reserved',original.requestKey,'not_accepted'],
+  ]);
+  host.pushSubscriptions([{events:['maitian.interaction']}]);
+  await timer.run(20000);
+  await timer.run(5000);
+  assert.deepEqual(host.published.map(event => event.id),['reserved','backlog-first','backlog-second']);
+  host.pushSubscriptions([]);
+  await timer.run(5000);
+  assert.equal(timer.pending[0].delay,5000);
 });
 
 test('a legacy host without subscriptions still claims', async () => {
